@@ -1,0 +1,205 @@
+"""Command-line entry points for the first-stage application."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from dataclasses import asdict, replace
+from pathlib import Path
+
+import torch
+
+from dronesim.maps import MapBounds, RandomMapConfig, generate_random_map
+from dronesim.sim import TensorDroneEnv, generate_scenario, load_scenario
+from dronesim.sim.baseline import RuleBasedController
+from dronesim.viewer import MapEditor, MatplotlibViewer, SimulationWindow, load_recording
+
+
+def view_main() -> None:
+    parser = argparse.ArgumentParser(description="Open the DroneSim live 2D viewer")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--drones", type=int, default=6)
+    parser.add_argument("--tasks", type=int, default=2)
+    parser.add_argument("--buildings", type=int, default=35)
+    parser.add_argument("--record", type=Path)
+    parser.add_argument("--scenario", type=Path)
+    arguments = parser.parse_args()
+    next_seed = arguments.seed
+
+    def create_env() -> TensorDroneEnv:
+        nonlocal next_seed
+        if arguments.scenario is not None:
+            return TensorDroneEnv([load_scenario(arguments.scenario)], device=arguments.device)
+        seed = next_seed
+        next_seed += 1
+        config = RandomMapConfig(
+            building_count=arguments.buildings,
+            pad_count=max(4, min(arguments.drones, 10)),
+            no_fly_zone_count=1,
+        )
+        map_data = generate_random_map(config, seed=seed, name=f"viewer-{seed}")
+        scenario = generate_scenario(map_data, arguments.drones, arguments.tasks, seed=seed)
+        return TensorDroneEnv([scenario], device=arguments.device)
+
+    SimulationWindow(create_env(), new_scenario=create_env, record_path=arguments.record).run()
+
+
+def edit_main() -> None:
+    parser = argparse.ArgumentParser(description="Open the DroneSim map editor")
+    parser.add_argument("--output", type=Path, default=Path("artifacts/maps/manual-map.json"))
+    parser.add_argument("--width", type=float, default=1000.0)
+    parser.add_argument("--height", type=float, default=1000.0)
+    arguments = parser.parse_args()
+    MapEditor(MapBounds(0, 0, arguments.width, arguments.height), arguments.output).run()
+
+
+def replay_main() -> None:
+    import matplotlib.pyplot as plt
+
+    parser = argparse.ArgumentParser(description="Replay a DroneSim recording")
+    parser.add_argument("recording", type=Path)
+    parser.add_argument("--speed", type=float, default=1.0)
+    arguments = parser.parse_args()
+    recording = load_recording(arguments.recording)
+    viewer = MatplotlibViewer(recording.map_data)
+    plt.show(block=False)
+    previous_time = None
+    for frame in recording.frames:
+        if not plt.fignum_exists(viewer.figure.number):
+            break
+        viewer.draw(frame, mode="human")
+        if previous_time is not None:
+            plt.pause(max(0.001, (frame["time"] - previous_time) / arguments.speed))
+        previous_time = frame["time"]
+    plt.show()
+
+
+def headless_main() -> None:
+    parser = argparse.ArgumentParser(description="Run batched DroneSim without rendering")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--envs", type=int, default=64)
+    parser.add_argument("--drones", type=int, default=16)
+    parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--buildings", type=int, default=35)
+    arguments = parser.parse_args()
+    scenarios = []
+    for index in range(arguments.envs):
+        seed = arguments.seed + index
+        map_data = generate_random_map(
+            RandomMapConfig(
+                building_count=arguments.buildings,
+                pad_count=max(4, min(arguments.drones, 12)),
+                no_fly_zone_count=1,
+            ),
+            seed,
+        )
+        scenarios.append(generate_scenario(map_data, arguments.drones, 2, seed))
+    env = TensorDroneEnv(scenarios, device=arguments.device)
+    controller = RuleBasedController()
+    started = time.perf_counter()
+    for _step in range(arguments.steps):
+        env.step(controller.act(env))
+    if env.device.type == "cuda":
+        torch.cuda.synchronize(env.device)
+    elapsed = time.perf_counter() - started
+    simulated_steps = arguments.envs * arguments.steps
+    metrics = env.metrics()
+    print(
+        f"device={env.device} envs={arguments.envs} drones={arguments.drones} "
+        f"steps={arguments.steps} wall_s={elapsed:.3f} "
+        f"env_steps_per_s={simulated_steps / elapsed:.0f}"
+    )
+    print(
+        f"completed={metrics['completed_tasks'].sum().item()} "
+        f"collisions={metrics['collision_count'].sum().item()} "
+        f"altitude_violations={metrics['altitude_violation_count'].sum().item()}"
+    )
+
+
+def train_main() -> None:
+    from dronesim.training.config import load_training_config
+    from dronesim.training.trainer import PPOTrainer
+
+    parser = argparse.ArgumentParser(description="Train the Transformer cloud brain with PPO")
+    parser.add_argument("--config", type=Path, default=Path("configs/train_20m.yaml"))
+    parser.add_argument("--device")
+    parser.add_argument("--num-envs", type=int)
+    parser.add_argument("--total-steps", type=int)
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--max-updates", type=int)
+    arguments = parser.parse_args()
+    config = load_training_config(arguments.config)
+    if arguments.device is not None:
+        config = replace(config, device=arguments.device)
+    if arguments.num_envs is not None:
+        config = replace(config, num_envs=arguments.num_envs)
+    if arguments.total_steps is not None:
+        config = replace(config, ppo=replace(config.ppo, total_env_steps=arguments.total_steps))
+    trainer = PPOTrainer(config)
+    if arguments.resume is not None:
+        trainer.load_checkpoint(arguments.resume)
+    trainer.train(max_updates=arguments.max_updates)
+
+
+def benchmark_training_main() -> None:
+    from dronesim.training.config import load_training_config
+    from dronesim.training.trainer import PPOTrainer
+
+    parser = argparse.ArgumentParser(description="Benchmark one Transformer PPO update")
+    parser.add_argument("--config", type=Path, default=Path("configs/train_20m.yaml"))
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--stage", type=int, default=6)
+    parser.add_argument("--num-envs", type=int, default=8)
+    parser.add_argument("--rollout-steps", type=int, default=32)
+    parser.add_argument("--epochs", type=int, default=2)
+    arguments = parser.parse_args()
+    base = load_training_config(arguments.config)
+    if not 0 <= arguments.stage < len(base.curriculum):
+        raise ValueError("stage index out of range")
+    ppo = replace(
+        base.ppo,
+        rollout_steps=arguments.rollout_steps,
+        update_epochs=arguments.epochs,
+        minibatch_size=min(base.ppo.minibatch_size, 256),
+        auto_minibatch=True,
+        total_env_steps=arguments.num_envs * arguments.rollout_steps,
+        checkpoint_interval_steps=10**12,
+    )
+    config = replace(
+        base,
+        device=arguments.device,
+        num_envs=arguments.num_envs,
+        run_dir="artifacts/training/benchmark",
+        ppo=ppo,
+        curriculum=(base.curriculum[arguments.stage],),
+    )
+    trainer = PPOTrainer(config)
+    trainer.train(max_updates=1, save_final_checkpoint=False)
+
+
+def evaluate_main() -> None:
+    from dronesim.training.config import load_training_config
+    from dronesim.training.evaluate import evaluate_checkpoint
+
+    parser = argparse.ArgumentParser(description="Evaluate a cloud-brain checkpoint")
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--config", type=Path, default=Path("configs/train_20m.yaml"))
+    parser.add_argument("--device")
+    parser.add_argument("--stage", type=int)
+    parser.add_argument("--episodes", type=int, default=128)
+    parser.add_argument("--num-envs", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=1_000_042)
+    arguments = parser.parse_args()
+    result = evaluate_checkpoint(
+        load_training_config(arguments.config),
+        arguments.checkpoint,
+        stage_index=arguments.stage,
+        episodes=arguments.episodes,
+        num_envs=arguments.num_envs,
+        device=arguments.device,
+        seed=arguments.seed,
+    )
+    print(json.dumps(asdict(result), ensure_ascii=False, indent=2))

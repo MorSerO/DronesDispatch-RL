@@ -1,0 +1,65 @@
+"""Procedural environment construction for gradual curriculum stages."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from dronesim.maps import MapBounds, RandomMapConfig, generate_random_map
+from dronesim.sim.config import SimulatorConfig
+from dronesim.sim.env import TensorDroneEnv
+from dronesim.sim.scenario import generate_scenario
+from dronesim.sim.tasks import TaskStreamConfig
+from dronesim.training.config import CurriculumStage
+
+
+def build_curriculum_env(
+    stage: CurriculumStage,
+    num_envs: int,
+    seed: int,
+    device: str | torch.device,
+) -> TensorDroneEnv:
+    scenarios = []
+    building_min = max(6.0, stage.map_size * 0.018)
+    building_max = max(building_min + 1.0, stage.map_size * 0.065)
+    no_fly_min = max(12.0, stage.map_size * 0.035)
+    no_fly_max = max(no_fly_min + 1.0, stage.map_size * 0.1)
+    for env_index in range(num_envs):
+        scenario_seed = seed + env_index * 1009
+        map_config = RandomMapConfig(
+            bounds=MapBounds(0.0, 0.0, stage.map_size, stage.map_size),
+            building_count=stage.buildings,
+            pad_count=stage.pads,
+            no_fly_zone_count=stage.no_fly_zones,
+            building_width_range=(building_min, building_max),
+            building_depth_range=(building_min, building_max),
+            building_height_range=(8.0, 130.0),
+            no_fly_size_range=(no_fly_min, no_fly_max),
+            pad_edge_margin=max(8.0, stage.map_size * 0.03),
+            pad_clearance=max(5.0, stage.map_size * 0.015),
+            pad_min_separation=max(15.0, stage.map_size * 0.08),
+            layout="street_grid" if stage.buildings >= 12 else "random",
+            ensure_reachable=True,
+        )
+        map_data = generate_random_map(
+            map_config, scenario_seed, name=f"{stage.name}-{scenario_seed}"
+        )
+        stream = TaskStreamConfig(
+            mode=stage.task_stream_mode,
+            rate=stage.task_rate,
+            max_active=stage.max_active_tasks,
+        )
+        scenarios.append(
+            generate_scenario(
+                map_data,
+                num_drones=stage.drones,
+                tasks_per_drone=stage.tasks_per_drone,
+                seed=scenario_seed,
+                name=f"{stage.name}-{scenario_seed}",
+                task_stream=stream,
+                deadline_per_leg=stage.deadline_per_leg,
+            )
+        )
+    simulator_config = SimulatorConfig(max_episode_steps=math.ceil(stage.episode_seconds / 0.1))
+    return TensorDroneEnv(scenarios, config=simulator_config, device=device)

@@ -1,0 +1,364 @@
+# DroneSim：无人机云脑张量仿真
+
+当前版本已经完成 `PROJECT_DOC.md` 中强化学习训练之前的第一阶段 **M1.1–M1.9**，并完成
+约 20M 参数的 Transformer-PPO 云脑训练框架。项目包含可视化应用、地图与任务编辑、
+张量化仿真、CUDA 并行、规则式基线、稳定的 RL 接口、课程学习、TensorBoard 日志与
+断点续训。仓库提供的是可训练代码和配置，不包含已经收敛的 400M steps 权重。
+
+逐项验收记录见 `PHASE1_REPORT.md`。
+
+## 已完成
+
+- 不可变、强校验的地图模型：边界、建筑 AABB、起降点、任意多边形禁飞区。
+- UTF-8 JSON 读写，兼容 `PROJECT_DOC.md` 第 7.3 节 schema，并增加版本字段。
+- 确定性随机地图：`random` / `street_grid` 布局、独立 seed、放置约束。
+- 手动地图构建 API，可直接作为后续 2D 编辑器的模型层。
+- 可选的 64×64 粗粒度可达性检查，100m 及以上建筑视作不可飞越。
+- 批量张量：变长建筑/起降点/禁飞区经 padding + mask 变为 `[B,...]`，可直接驻留 CUDA。
+- 向量化 4 通道地图观测：建筑占据、高度、起降点热力图、禁飞区掩码。
+- RL 协议：观测 `[B,4,64,64] + [B,N,20]`，动作 `[B,N,3]`，并支持可变机队 mask。
+- L0 质点运动学 + L1 航向、水平/垂直加速度限幅；云脑连续控制等待、起飞、飞行和降落。
+- 建筑、机间、地面、边界、高度和禁飞区检测，以及安全间隔事件。
+- 随机/固定频率任务流、手动任务、任务链、生成/截止时间、递增逾期惩罚和 KPI。
+- 规则式控制器：直飞、分层升降、建筑/禁飞区前视和局部机间避让。
+- 2D 实时 Viewer：高度颜色、航向、轨迹、任务连线、KPI 和单机点选。
+- 2D 地图/任务编辑器、JSON 轨迹录制和回放。
+- Headless 批量运行；运动学、碰撞、任务和观测均保持在同一 PyTorch device。
+- 20,546,503 参数的地图 CNN + 机队 Transformer actor-critic。
+- GPU PPO：GAE、裁剪策略/价值损失、KL 提前停止、梯度裁剪、BF16/FP16 混合精度。
+- 11 级小梯度课程、400M 环境步预算、自动显存档位、断点和训练吞吐基准。
+
+## 环境安装
+
+项目支持 Python 3.10+，当前已在 Python 3.14.7、PyTorch 2.11.0、CUDA 12.8 和
+RTX 5060 Laptop GPU 上完成验证。CUDA 是否可用取决于安装的 PyTorch wheel、显卡驱动
+和硬件。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+上面的第一条安装 CUDA 12.8 构建；纯 CPU 环境可省略它，让项目依赖解析器安装默认构建。
+
+## 打开实时地图窗口
+
+```powershell
+.\.venv\Scripts\dronesim-view.exe
+```
+
+也可以不使用安装后的命令入口：
+
+```powershell
+.\.venv\Scripts\python.exe examples\run_viewer.py --device auto --drones 6 --tasks 2
+```
+
+窗口控制：
+
+- `Space`：暂停/继续；`Right`：单步。
+- `1` / `4` / `6`：1× / 4× / 16× 推进。
+- `R`：重置当前场景；`N`：生成新的随机地图和任务。
+- 鼠标点击无人机：显示单机位置、速度、阶段和电量。
+- `W`：保存轨迹；`Q` 或 `Esc`：退出。
+
+## 打开地图和任务编辑器
+
+```powershell
+.\.venv\Scripts\dronesim-edit.exe --output artifacts\maps\manual-map.json
+```
+
+编辑器控制：`P` 放置起降点、`B` 两次点击绘制建筑、`F` 绘制禁飞多边形并用
+`Enter` 完成、`T` 依次选择两个起降点建立任务、`+/-` 调整建筑高度、`S` 保存。
+
+## Headless / GPU 批量运行
+
+```powershell
+.\.venv\Scripts\dronesim-headless.exe --device cuda:0 --envs 64 --drones 16 --steps 1000
+```
+
+安装后也可单独检查地图张量和 CUDA 路径：
+
+```powershell
+.\.venv\Scripts\python.exe examples\check_acceleration.py
+```
+
+脚本自动优先选择 `cuda`，输出 PyTorch 版本、设备、观测形状和所有张量是否位于同一设备。
+
+## 20M Transformer-PPO 训练
+
+先运行一次完整的“采样 + GAE + PPO 更新”基准，确认 CUDA 路径、显存和数值都正常：
+
+```powershell
+.\.venv\Scripts\dronesim-benchmark-training.exe --device cuda --stage 6 --num-envs 64 --rollout-steps 128 --epochs 4
+```
+
+开始默认 400M 环境步训练：
+
+```powershell
+.\.venv\Scripts\dronesim-train.exe --config configs\train_20m.yaml --device cuda:0
+```
+
+断点默认每 5M steps 写入 `artifacts/training/cloud-brain-20m/checkpoints/`。恢复时使用：
+
+```powershell
+.\.venv\Scripts\dronesim-train.exe --config configs\train_20m.yaml --resume artifacts\training\cloud-brain-20m\checkpoints\step-5000000.pt
+```
+
+查看曲线：
+
+```powershell
+.\.venv\Scripts\tensorboard.exe --logdir artifacts\training\cloud-brain-20m\tensorboard
+```
+
+`metrics.jsonl` 同时记录 throughput、policy/value loss、entropy、KL、梯度范数、成功率、
+碰撞率和迟到时间。快速冒烟测试可追加 `--total-steps 32768 --max-updates 2`；这只验证程序，
+不能产生可用策略。
+
+训练后用一组独立 seed 做确定性验收（不从策略分布采样）：
+
+```powershell
+.\.venv\Scripts\dronesim-evaluate.exe artifacts\training\cloud-brain-20m\checkpoints\final.pt --stage 10 --episodes 128 --num-envs 16 --device cuda:0
+```
+
+评估输出平均 return、任务成功率、发生过碰撞的 episode 比例和平均迟到秒数；省略 `--stage`
+时使用断点保存的课程级别。
+
+### 地图网格与输入结构
+
+每个并行环境的静态地图只在创建或换图时栅格化一次，缓存为 `[B, 4, 64, 64]` 的
+`float32` 张量。64×64 是归一化空间网格，所以地图从 120m 增长到 1200m 时输入尺寸不变，
+单格实际边长随地图尺寸从约 1.875m 增加到 18.75m。
+
+| 通道 | 含义 | 数值 |
+|---|---|---|
+| 0 | 建筑占据 | 建筑内 1，否则 0 |
+| 1 | 建筑高度 | `height / 100m` 后裁剪至 `[0,1]` |
+| 2 | 起降点 | 以起降点为中心、σ=1.5 格的高斯热图 |
+| 3 | 禁飞区 | 多边形内部 1，否则 0 |
+
+动态机队输入为 `[B, N, 20]`，20 维依次是：归一化 `xyz` 位置 3、归一化 `xyz` 速度 3、
+`cos(yaw), sin(yaw)` 2、水平速度 1、四类语义 phase one-hot 4、剩余能量 1、相对任务目标
+`xyz` 3、归一化目标水平距离 1、任务剩余期限 1、距高度上限的余量 1。`drone_mask [B,N]`
+屏蔽 padding，因此同一个模型可处理 1–64 架无人机。
+
+### 网络结构与参数量
+
+网络是 centralized actor-critic：所有无人机共享策略参数，地图 token 作为全局 critic token。
+Transformer 没有加入无人机编号位置编码，因此交换无人机排列会等价地交换动作输出，避免策略
+记住“第几号飞机”。
+
+| 模块 | 结构 | 参数量 |
+|---|---|---:|
+| 地图编码器 | Conv `4→64→128→256→256`，GELU，全局池化，Linear `256→512` | 1,093,056 |
+| 无人机编码器 | 共享 MLP `20→512→512` | 273,408 |
+| 类型嵌入 | 地图/无人机各一个 512 维 token type | 1,024 |
+| 机队 Transformer | 6 层，`d_model=512`，8 heads，FFN=2048，Pre-LN，GELU | 18,914,304 |
+| 输出归一化 | LayerNorm 512 | 1,024 |
+| 策略头 | 每机共享 `512→256→3` | 132,099 |
+| 价值头 | 地图 token `512→256→1` | 131,585 |
+| **合计** | 含 3 个可学习 `log_std` | **20,546,503** |
+
+策略先输出三维高斯分布的未约束动作，再经 `tanh` 映射为目标航向 `[-π,π]`、目标水平速度
+`[0,20] m/s`、目标垂直速度 `[-5,5] m/s`。这些是连续目标而非瞬时状态；环境继续施加
+1.5 rad/s 转弯、5 m/s² 水平加速度和 3 m/s² 垂直加速度限制。起飞等待、斜向起飞、
+巡航变高和任意轨迹降落都由同一动作空间学习，没有硬切换的起降/巡航控制器。
+
+PPO 对每架有效无人机计算裁剪概率比，再用同一个集中式 GAE advantage 训练共享策略；这样在
+机队规模从 1 增至 64 时不会因把 64 架飞机的 log-prob 相加而造成概率比指数爆炸。value 是
+每个环境一个集中式标量。默认 `rollout=256`、64 env（每次更新 16,384 环境步）、4 epochs、
+`γ=0.995`、`λ=0.95`、clip/value-clip=0.2、entropy=0.01、max-grad-norm=0.5、target-KL=0.025。
+学习率从 `1.2e-4` 线性降至 `1.2e-5`，训练 reward 统一乘 `0.01` 以改善 critic 数值尺度。
+
+### 奖励函数
+
+环境在每个决策步对一个并行场景给出一个集中式奖励：
+
+```text
+r_raw = 0.1 * Σ(本步到目标距离减少量)
+      + 100 * 本步完成任务数
+      - 1000 * I(发生碰撞)
+      - 300 * I(高度违规)
+      - 300 * I(越界)
+      - 0.01 * dt
+      - 0.02 * Σ(本步能耗)
+      - 0.05 * Σ(当前任务逾期秒数) * dt
+      - 1.0 * Σ(本步送达任务的最终迟到秒数)
+r_train = 0.01 * r_raw
+```
+
+`dt=0.1s`。进度项鼓励接近当前运输目标，完成奖励防止只靠 shaping 徘徊；碰撞是大额终止
+惩罚。逾期有两层代价：超过 deadline 后每一步按当前逾期量积分，最终送达再按总迟到秒数
+扣分，所以晚 30 秒一定比晚 10 秒更差。任务在 `generation_time` 前不可执行，云脑还必须学习
+任务出现后的调度、起飞时机和多机协调。奖励系数在 `configs/default.yaml`，训练尺度在
+`configs/train_20m.yaml`，两者分开便于调 reward 而不破坏环境 KPI。
+
+### 课程设置
+
+课程故意拆成 11 个小台阶。每一级至少训练 `min steps`；随后最近 200 个已结束 episode
+（至少收集 `min(50, num_envs)` 个）成功率达到阈值就晋级。若迟迟不达标则在 `max steps`
+强制晋级，防止单个课程耗尽全部预算。全局预算 400M steps，高于原项目文档的基础建议；达到
+总预算就停止，因此各级 max steps 之和可以大于 400M。
+
+| 级别 | 地图/无人机 | 建筑/禁飞区 | 任务流 | deadline/段 | 成功阈值 | min–max steps |
+|---|---|---|---|---:|---:|---:|
+| C0 | 120m / 1 | 0 / 0 | 1 个；等待与自由起飞 | 120s | 97% | 5–15M |
+| C1 | 180m / 1 | 3 / 0 | 2 个；开阔单机 | 180s | 96% | 8–20M |
+| C2 | 250m / 2 | 8 / 0 | 每机 2 个 | 220s | 94% | 10–25M |
+| C3 | 350m / 4 | 15 / 0 | 每机 2 个 | 260s | 92% | 15–30M |
+| C4 | 450m / 6 | 25 / 1 | 每机 2 个 | 320s | 90% | 18–35M |
+| C5 | 600m / 10 | 35 / 1 | fixed，0.20 task/s | 380s | 88% | 22–40M |
+| C6 | 750m / 16 | 50 / 2 | fixed，0.15 task/s | 440s | 86% | 26–45M |
+| C7 | 900m / 24 | 65 / 3 | Poisson，0.12 task/s | 500s | 84% | 30–50M |
+| C8 | 1000m / 32 | 80 / 4 | Poisson，0.10 task/s | 560s | 82% | 35–60M |
+| C9 | 1100m / 48 | 90 / 5 | Poisson，0.08 task/s | 620s | 80% | 40–70M |
+| C10 | 1200m / 64 | 100 / 6 | Poisson，0.07 task/s | 700s | 78% | 50–90M |
+
+每个环境使用不同确定性 seed，换级会重新生成一批地图。后五级还逐步增加 active task 上限、
+episode 时长和每机任务数。所有课程字段均可直接在 `configs/train_20m.yaml` 修改；若研究重点
+是最终 64 机调度，可复制配置、缩短 C0–C5 的 `min_env_steps`，不要修改已有断点对应的模型维度。
+
+### 显存档位与训练时间估算
+
+2026-08-15 在本项目环境（PyTorch 2.11.0+cu128、BF16、4 PPO epochs）对用户的 RTX 5060
+Laptop 8GB 实测：C2/2 机约 **1,437 steps/s**，C6/16 机约 **1,027 steps/s**，C10/64 机
+约 **395 steps/s**。每组均为 64 env、128 rollout 的完整 PPO 更新，而不是只测模型 forward。
+
+下表估算完整 400M steps，假定不开 Viewer、GPU 持续满功耗、散热稳定，并根据显存适当调整
+env/minibatch。课程停留长度和笔记本 TGP 会造成很大差异，因此应把区间用于排期而非性能承诺。
+
+| GPU | 显存 | 建议 env / minibatch | 预计 400M 用时 |
+|---|---:|---:|---:|
+| RTX 3060 | 12GB | 48–64 / 384 | 12–18 天 |
+| RTX 3070 | 8GB | 48–64 / 256 | 9–14 天 |
+| RTX 3080 | 10/12GB | 64 / 384 | 6.5–10 天 |
+| RTX 3090 | 24GB | 96 / 768 | 5–8 天 |
+| RTX 4060 | 8GB | 48–64 / 256 | 10–15 天 |
+| RTX 4070 | 12GB | 64 / 384 | 6–9 天 |
+| RTX 4080 / SUPER | 16GB | 96 / 512 | 3.5–5.5 天 |
+| RTX 4090 | 24GB | 128 / 768 | 2.2–3.5 天 |
+| **RTX 5060 Laptop（本机）** | **8GB** | **64 / 256** | **7–11 天** |
+| RTX 5060 Desktop | 8GB | 64 / 256 | 6.5–10 天 |
+| RTX 5070 | 12GB | 64–96 / 384 | 4.5–7 天 |
+| RTX 5080 | 16GB | 96–128 / 512 | 2.8–4.5 天 |
+| RTX 5090 | 32GB | 128–192 / 1024 | 1.6–2.8 天 |
+
+显存档位默认由代码自动选择 minibatch：`<10GB→256`、`<16GB→384`、`<22GB→512`、
+`<30GB→768`、其余 1024；`num_envs` 可用 `--num-envs` 覆盖。先在目标机器运行同一 stage 6
+基准，再用 `预计秒数 ≈ 400,000,000 / 加权平均 steps/s` 修正表格。50 系桌面卡显存与核心规格
+参考 [NVIDIA GeForce 对比页](https://www.nvidia.com/en-us/geforce/graphics-cards/compare/?section=compare-specs)，
+40 系参考 [NVIDIA RTX 40 系规格](https://www.nvidia.com/en-us/geforce/graphics-cards/40-series/)，
+本机 Laptop GPU 的 8GB 显存和 45–100W 功耗范围参考
+[NVIDIA RTX 50 Laptop 规格](https://www.nvidia.com/en-eu/geforce/laptops/50-series/)。
+
+这些吞吐对应约 39–144 倍的“所有并行环境累计模拟时间/墙钟时间”；它不表示单架无人机的
+物理运动被改写，也不保证 400M steps 就一定收敛。应以成功率、碰撞率、迟到时间和独立 seed
+评估为最终验收标准。
+
+## Python API
+
+```python
+from dronesim.maps import RandomMapConfig, generate_random_map, save_map
+from dronesim.maps.tensors import MapTensorBatch
+
+maps = [generate_random_map(RandomMapConfig(), seed=i) for i in range(32)]
+batch = MapTensorBatch.from_maps(maps, device="cuda")
+map_observation = batch.rasterize()  # [32, 4, 64, 64]，留在 CUDA
+save_map(maps[0], "artifacts/maps/example.json")
+```
+
+完整仿真：
+
+```python
+from dronesim.maps import RandomMapConfig, generate_random_map
+from dronesim.sim import RuleBasedController, TensorDroneEnv, generate_scenario
+
+map_data = generate_random_map(RandomMapConfig(), seed=42)
+scenario = generate_scenario(map_data, num_drones=8, tasks_per_drone=2, seed=42)
+env = TensorDroneEnv([scenario], device="cuda:0")
+controller = RuleBasedController()
+
+observation, info = env.reset(42)
+observation, reward, done, info = env.step(controller.act(env))
+```
+
+### 连续起降与飞行控制
+
+`phase` 只是供观察和 Viewer 显示的语义标签，不会覆盖动作。云脑在所有飞行阶段始终使用
+同一组 `(目标航向, 目标水平速度, 目标爬升率)`：
+
+- 地面时保持 `v_z <= 0` 即继续等待，由云脑决定起飞时刻。
+- 地面时给出 `v_z > 0.05` 即离地，同时可以给出水平速度，实现斜向/水平加速起飞。
+- 飞行中可随时改变高度、速度和方向；landing 标签下也可重新爬升或离开起降点。
+- 在目标起降点半径内下降到接地容差并保持非正垂直速度，才完成任务。
+
+转弯、水平加速度和垂直加速度仍分别受 `yaw_rate_max`、
+`horizontal_acceleration_max`、`vertical_acceleration_max` 限制。
+
+### 任务时间与逾期代价
+
+每个 `TransportTask` 都有绝对仿真时间字段 `generation_time` 和 `deadline`。任务在生成前
+不会进入云脑的可执行集合；超过截止时间后，环境每步按“当前逾期秒数 × dt”扣分，送达
+时再按总逾期秒数追加扣分，因此越晚送达惩罚越大。旧 JSON 中的 `release_time` 在读取时
+仍会兼容映射到 `generation_time`。
+
+手动建图：
+
+```python
+from dronesim.maps import ManualMapBuilder, MapBounds
+
+map_data = (
+    ManualMapBuilder(MapBounds(0, 0, 1000, 1000), name="manual-city")
+    .add_building(100, 200, 160, 260, height=45)
+    .add_pad(0, 50, 50)
+    .add_pad(1, 900, 900)
+    .add_no_fly_zone([(400, 400), (500, 400), (500, 500), (400, 500)])
+    .build()
+)
+```
+
+## RL 接口约定
+
+`TensorDroneEnv` 已实现 `dronesim.rl.api.RLVectorEnv` 契约：
+
+```text
+reset(seeds) -> ({map_feat, drones, drone_mask}, info)
+step(actions) -> (observation, reward, done, info)
+actions.shape == [num_envs, max_drones, 3]
+```
+
+机队数量变化使用 `drone_mask` 表示，避免每次重建 GPU 张量和策略网络。静态地图只在
+初始化/换图时栅格化并缓存，`step()` 只推进动态状态。环境奖励已包含进度、完成、碰撞、
+约束、能耗和递增逾期代价，并已由上面的 PPO 训练器使用。
+
+## 轨迹录制与回放
+
+启动 Viewer 时传入 `--record`，退出时会保存：
+
+```powershell
+.\.venv\Scripts\python.exe examples\run_viewer.py --record artifacts\recordings\demo.json
+.\.venv\Scripts\dronesim-replay.exe artifacts\recordings\demo.json --speed 4
+```
+
+## 测试
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\ruff.exe check .
+```
+
+测试覆盖地图/任务 JSON、确定性生成、可达性、运动学限幅、任务闭环、碰撞终止、
+CPU/CUDA 并行、RGB 渲染、录制回放、模型形状/参数量、GAE 与 PPO 更新。
+
+## 目录
+
+```text
+src/dronesim/maps/       地图模型、生成、存取、可达性与张量化
+src/dronesim/sim/        场景、任务、运动学、碰撞、事件、KPI 和规则式基线
+src/dronesim/viewer/     实时 Viewer、编辑器、录制回放和交互应用
+src/dronesim/rl/         RL 环境协议、动作校验、观测构建
+src/dronesim/training/   Transformer 模型、rollout buffer、GAE、PPO、课程与训练器
+configs/                 仿真默认配置和 20M/400M 训练配置
+examples/                Viewer、编辑器、Headless、训练、回放和加速检查入口
+tests/                   地图、仿真、张量、Viewer、CUDA 与训练组件测试
+```

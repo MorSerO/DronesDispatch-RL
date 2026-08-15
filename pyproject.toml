@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dronesim"
+version = "0.4.0"
+description = "Tensor-ready urban drone fleet simulation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "tensorboard>=2.16",
+    "torch>=2.2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+dronesim-view = "dronesim.cli:view_main"
+dronesim-edit = "dronesim.cli:edit_main"
+dronesim-headless = "dronesim.cli:headless_main"
+dronesim-replay = "dronesim.cli:replay_main"
+dronesim-train = "dronesim.cli:train_main"
+dronesim-benchmark-training = "dronesim.cli:benchmark_training_main"
+dronesim-evaluate = "dronesim.cli:evaluate_main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

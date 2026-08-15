@@ -1,0 +1,302 @@
+"""End-to-end rollout, PPO update, curriculum, logging, and checkpoint loop."""
+
+from __future__ import annotations
+
+import json
+import random
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch.utils.tensorboard import SummaryWriter
+
+from dronesim.training.buffer import RolloutBuffer
+from dronesim.training.config import (
+    TrainingConfig,
+    automatic_minibatch_size,
+)
+from dronesim.training.curriculum import build_curriculum_env
+from dronesim.training.model import CloudBrainActorCritic
+from dronesim.training.ppo import PPOOptimizer, PPOUpdateMetrics
+
+
+class PPOTrainer:
+    def __init__(self, config: TrainingConfig) -> None:
+        self.config = config
+        self.device = _resolve_device(config.device)
+        _seed_everything(config.seed)
+        self.run_dir = Path(config.run_dir)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.checkpoint_dir = self.run_dir / "checkpoints"
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        self.writer = SummaryWriter(self.run_dir / "tensorboard")
+        self.metrics_path = self.run_dir / "metrics.jsonl"
+        self.model = CloudBrainActorCritic(config.model).to(self.device)
+        self.ppo = PPOOptimizer(self.model, config.ppo, self.device)
+        self.global_steps = 0
+        self.update_index = 0
+        self.stage_index = 0
+        self.stage_steps = 0
+        self.last_checkpoint_steps = 0
+        self.recent_success: deque[float] = deque(maxlen=200)
+        self.recent_collision: deque[float] = deque(maxlen=200)
+        self.recent_lateness: deque[float] = deque(maxlen=200)
+        self.env = self._build_stage_env()
+        self.observation, _ = self.env.reset(config.seed)
+        self.minibatch_size = self._resolve_minibatch_size()
+        self.buffer = self._new_buffer()
+
+    def train(self, max_updates: int | None = None, save_final_checkpoint: bool = True) -> None:
+        started = time.perf_counter()
+        print(
+            f"model_parameters={self.model.parameter_count:,} device={self.device} "
+            f"num_envs={self.config.num_envs} minibatch={self.minibatch_size}"
+        )
+        while self.global_steps < self.config.ppo.total_env_steps:
+            if max_updates is not None and self.update_index >= max_updates:
+                break
+            rollout_started = time.perf_counter()
+            self._collect_rollout()
+            rollout_seconds = time.perf_counter() - rollout_started
+            update_started = time.perf_counter()
+            update_metrics = self.ppo.update(self.buffer, self.minibatch_size)
+            update_seconds = time.perf_counter() - update_started
+            batch_steps = self.config.ppo.rollout_steps * self.config.num_envs
+            self.global_steps += batch_steps
+            self.stage_steps += batch_steps
+            self.update_index += 1
+            learning_rate = self.ppo.set_progress(self.global_steps)
+            self._log_update(
+                update_metrics,
+                rollout_seconds,
+                update_seconds,
+                learning_rate,
+                started,
+            )
+            self.buffer.clear()
+            if (
+                self.global_steps - self.last_checkpoint_steps
+                >= self.config.ppo.checkpoint_interval_steps
+            ):
+                self.save_checkpoint()
+            if self._should_advance_stage():
+                self._advance_stage()
+        if save_final_checkpoint:
+            self.save_checkpoint(self.checkpoint_dir / "final.pt")
+        self.writer.close()
+        self.env.close()
+
+    def _collect_rollout(self) -> None:
+        self.model.eval()
+        amp_enabled = self.config.ppo.mixed_precision and self.device.type == "cuda"
+        amp_dtype = torch.bfloat16 if self.config.ppo.amp_dtype == "bfloat16" else torch.float16
+        for _step in range(self.config.ppo.rollout_steps):
+            with (
+                torch.no_grad(),
+                torch.autocast(
+                    device_type=self.device.type,
+                    dtype=amp_dtype,
+                    enabled=amp_enabled,
+                ),
+            ):
+                action, raw_action, log_probability, value = self.model.act(self.observation)
+            next_observation, reward, done, info = self.env.step(action.float())
+            self.buffer.add(
+                self.observation["drones"],
+                raw_action,
+                log_probability,
+                reward * self.config.ppo.reward_scale,
+                done,
+                value,
+            )
+            if done.any().item():
+                self._record_completed_episodes(done, info["metrics"])
+                next_observation, _ = self.env.reset_done(done)
+            self.observation = next_observation
+        with (
+            torch.no_grad(),
+            torch.autocast(
+                device_type=self.device.type,
+                dtype=amp_dtype,
+                enabled=amp_enabled,
+            ),
+        ):
+            _, last_value = self.model(self.observation)
+        self.buffer.compute_gae(
+            last_value.float(), self.config.ppo.gamma, self.config.ppo.gae_lambda
+        )
+        self.model.train()
+
+    def _record_completed_episodes(
+        self, done: torch.Tensor, metrics: dict[str, torch.Tensor]
+    ) -> None:
+        indices = done.nonzero(as_tuple=False).squeeze(-1)
+        success = metrics["success_rate"][indices].detach().cpu().tolist()
+        collisions = (metrics["collision_count"][indices] > 0).float().detach().cpu().tolist()
+        lateness = metrics["total_lateness"][indices].detach().cpu().tolist()
+        self.recent_success.extend(float(value) for value in success)
+        self.recent_collision.extend(float(value) for value in collisions)
+        self.recent_lateness.extend(float(value) for value in lateness)
+
+    def _log_update(
+        self,
+        metrics: PPOUpdateMetrics,
+        rollout_seconds: float,
+        update_seconds: float,
+        learning_rate: float,
+        training_started: float,
+    ) -> None:
+        samples = self.config.ppo.rollout_steps * self.config.num_envs
+        total_seconds = rollout_seconds + update_seconds
+        stage = self.config.curriculum[self.stage_index]
+        success = _mean(self.recent_success)
+        collision = _mean(self.recent_collision)
+        lateness = _mean(self.recent_lateness)
+        values = {
+            "global_steps": self.global_steps,
+            "update": self.update_index,
+            "stage": stage.name,
+            "stage_index": self.stage_index,
+            "stage_steps": self.stage_steps,
+            "samples_per_second": samples / max(total_seconds, 1e-6),
+            "rollout_seconds": rollout_seconds,
+            "update_seconds": update_seconds,
+            "policy_loss": metrics.policy_loss,
+            "value_loss": metrics.value_loss,
+            "entropy": metrics.entropy,
+            "approximate_kl": metrics.approximate_kl,
+            "clip_fraction": metrics.clip_fraction,
+            "grad_norm": metrics.grad_norm,
+            "learning_rate": learning_rate,
+            "recent_success": success,
+            "recent_collision": collision,
+            "recent_lateness": lateness,
+            "wall_seconds": time.perf_counter() - training_started,
+        }
+        for key, value in values.items():
+            if isinstance(value, (int, float)):
+                self.writer.add_scalar(key, value, self.global_steps)
+        with self.metrics_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(values, ensure_ascii=False) + "\n")
+        if self.update_index % self.config.ppo.log_interval_updates == 0:
+            print(
+                f"steps={self.global_steps:,} stage={stage.name} "
+                f"sps={values['samples_per_second']:.0f} "
+                f"loss_pi={metrics.policy_loss:.3f} loss_v={metrics.value_loss:.3f} "
+                f"kl={metrics.approximate_kl:.4f} success={success:.3f}"
+            )
+
+    def _should_advance_stage(self) -> bool:
+        if self.stage_index >= len(self.config.curriculum) - 1:
+            return False
+        stage = self.config.curriculum[self.stage_index]
+        enough_episodes = len(self.recent_success) >= min(50, self.config.num_envs)
+        reached_quality = (
+            self.stage_steps >= stage.min_env_steps
+            and enough_episodes
+            and _mean(self.recent_success) >= stage.success_threshold
+        )
+        return reached_quality or self.stage_steps >= stage.max_env_steps
+
+    def _advance_stage(self) -> None:
+        self.save_checkpoint()
+        self.env.close()
+        self.stage_index += 1
+        self.stage_steps = 0
+        self.recent_success.clear()
+        self.recent_collision.clear()
+        self.recent_lateness.clear()
+        self.env = self._build_stage_env()
+        self.observation, _ = self.env.reset(self.config.seed + self.stage_index * 100_000)
+        self.buffer = self._new_buffer()
+        print(f"advanced_to_stage={self.config.curriculum[self.stage_index].name}")
+
+    def _build_stage_env(self):
+        stage = self.config.curriculum[self.stage_index]
+        return build_curriculum_env(
+            stage,
+            self.config.num_envs,
+            self.config.seed + self.stage_index * 100_000,
+            self.device,
+        )
+
+    def _new_buffer(self) -> RolloutBuffer:
+        return RolloutBuffer(
+            self.config.ppo.rollout_steps,
+            self.config.num_envs,
+            self.env.max_drones,
+            self.config.model.drone_state_size,
+            self.observation["map_feat"],
+            self.observation["drone_mask"],
+        )
+
+    def _resolve_minibatch_size(self) -> int:
+        configured = self.config.ppo.minibatch_size
+        if not self.config.ppo.auto_minibatch:
+            return configured
+        memory = None
+        if self.device.type == "cuda":
+            memory = torch.cuda.get_device_properties(self.device).total_memory
+        return automatic_minibatch_size(configured, memory)
+
+    def save_checkpoint(self, path: str | Path | None = None) -> Path:
+        destination = Path(path) if path else self.checkpoint_dir / f"step-{self.global_steps}.pt"
+        state = {
+            "version": 1,
+            "config": self.config.to_dict(),
+            "model": self.model.state_dict(),
+            "ppo": self.ppo.state_dict(),
+            "global_steps": self.global_steps,
+            "update_index": self.update_index,
+            "stage_index": self.stage_index,
+            "stage_steps": self.stage_steps,
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        }
+        temporary = destination.with_suffix(".tmp")
+        torch.save(state, temporary)
+        temporary.replace(destination)
+        self.last_checkpoint_steps = self.global_steps
+        return destination
+
+    def load_checkpoint(self, path: str | Path) -> None:
+        state: dict[str, Any] = torch.load(path, map_location=self.device, weights_only=False)
+        self.model.load_state_dict(state["model"])
+        self.ppo.load_state_dict(state["ppo"])
+        self.global_steps = int(state["global_steps"])
+        self.update_index = int(state["update_index"])
+        loaded_stage = int(state["stage_index"])
+        self.stage_steps = int(state["stage_steps"])
+        if loaded_stage != self.stage_index:
+            self.env.close()
+            self.stage_index = loaded_stage
+            self.env = self._build_stage_env()
+            self.observation, _ = self.env.reset(self.config.seed + self.stage_index * 100_000)
+            self.buffer = self._new_buffer()
+        torch.set_rng_state(state["torch_rng"].cpu())
+        if state.get("cuda_rng") is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(state["cuda_rng"])
+
+
+def _resolve_device(device: str) -> torch.device:
+    if device == "auto":
+        return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and resolved.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return resolved
+
+
+def _seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _mean(values: deque[float]) -> float:
+    return sum(values) / len(values) if values else 0.0

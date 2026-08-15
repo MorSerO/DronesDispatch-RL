@@ -1,0 +1,73 @@
+project:
+  seed: 42
+
+map:
+  bounds: [0.0, 0.0, 1000.0, 1000.0]
+  layout: street_grid
+  building_count: 80
+  building_width_range: [20.0, 80.0]
+  building_depth_range: [20.0, 80.0]
+  building_height_range: [10.0, 130.0]
+  pad_count: 8
+  pad_edge_margin: 25.0
+  pad_clearance: 15.0
+  pad_min_separation: 50.0
+  no_fly_zone_count: 2
+  no_fly_size_range: [30.0, 100.0]
+  ensure_reachable: true
+  reachability_grid_size: 64
+
+rl_interface:
+  map_channels: 4
+  map_grid_size: 64
+  drone_state_size: 20
+  action_size: 3
+  max_drones: 64
+
+simulation:
+  dt: 0.1
+  max_episode_steps: 12000
+  altitude_limit: 100.0
+  horizontal_speed_max: 20.0
+  vertical_speed_max: 5.0
+  horizontal_acceleration_max: 5.0
+  vertical_acceleration_max: 3.0
+  yaw_rate_max: 1.5
+  takeoff_altitude: 20.0
+  liftoff_vertical_speed_threshold: 0.05
+  touchdown_height_tolerance: 0.25
+  pad_radius: 6.0
+
+safety:
+  drone_radius: 1.0
+  minimum_horizontal_separation: 5.0
+  minimum_vertical_separation: 5.0
+  terminate_on_collision: true
+  terminate_on_altitude_violation: true
+  terminate_on_boundary_violation: true
+
+tasks:
+  stream_mode: poisson
+  rate: 0.1
+  max_active: 20
+  tasks_per_drone: 2
+
+reward:
+  progress: 0.1
+  completion: 100.0
+  collision: 1000.0
+  altitude_violation: 300.0
+  boundary_violation: 300.0
+  time: 0.01
+  energy: 0.02
+  overdue: 0.05
+  late_delivery: 1.0
+
+viewer:
+  trail_length: 200
+  default_speed: 1
+
+acceleration:
+  device: auto
+  dtype: float32
+  raster_chunk_size: 32
