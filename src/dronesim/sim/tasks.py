@@ -30,7 +30,7 @@ class TransportTask:
         if (
             self.payload_kg < 0
             or self.deadline <= 0
-            or self.priority < 0
+            or self.priority < 1
             or self.generation_time < 0
             or self.generation_time >= self.deadline
         ):

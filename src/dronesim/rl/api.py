@@ -9,13 +9,13 @@ from torch import Tensor
 
 MAP_CHANNELS = 4
 MAP_GRID_SIZE = 64
-OBSERVATION_STATE_SIZE = 20
+OBSERVATION_STATE_SIZE = 22
 ACTION_SIZE = 3
 
 
 class BatchedObservation(TypedDict):
     map_feat: Tensor  # [B, 4, 64, 64]
-    drones: Tensor  # [B, N, 20]
+    drones: Tensor  # [B, N, 22]
     drone_mask: Tensor  # [B, N], permits variable fleet sizes without shape churn
 
 

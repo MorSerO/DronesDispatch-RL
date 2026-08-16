@@ -20,7 +20,7 @@ map:
 rl_interface:
   map_channels: 4
   map_grid_size: 64
-  drone_state_size: 20
+  drone_state_size: 22
   action_size: 3
   max_drones: 64
 
@@ -37,6 +37,8 @@ simulation:
   liftoff_vertical_speed_threshold: 0.05
   touchdown_height_tolerance: 0.25
   pad_radius: 6.0
+  payload_reference_kg: 5.0
+  minimum_payload_performance_scale: 0.35
 
 safety:
   drone_radius: 1.0
@@ -62,6 +64,12 @@ reward:
   energy: 0.02
   overdue: 0.05
   late_delivery: 1.0
+  exploration: 0.05
+  stagnation: 0.02
+  stagnation_grace_seconds: 2.0
+  movement_epsilon: 0.02
+  exploration_grid_size: 16
+  priority_weight: 0.25
 
 viewer:
   trail_length: 200

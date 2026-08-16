@@ -48,7 +48,7 @@ class TensorMapTests(unittest.TestCase):
         validate_actions(actions, 2, 4, observation["drone_mask"])
 
         self.assertEqual(tuple(observation["map_feat"].shape), (2, 4, 64, 64))
-        self.assertEqual(tuple(observation["drones"].shape), (2, 4, 20))
+        self.assertEqual(tuple(observation["drones"].shape), (2, 4, 22))
         self.assertEqual(observation["drone_mask"].dtype, torch.bool)
 
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA unavailable")

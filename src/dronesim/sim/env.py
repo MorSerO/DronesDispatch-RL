@@ -73,6 +73,11 @@ class TensorDroneEnv:
 
         return self._current_target()
 
+    def observe(self) -> BatchedObservation:
+        """Return the current observation without advancing simulation time."""
+
+        return self._observation()
+
     def reset(
         self, seeds: int | Sequence[int] | None = None
     ) -> tuple[BatchedObservation, dict[str, Any]]:
@@ -113,6 +118,20 @@ class TensorDroneEnv:
         self.flight_time = torch.zeros_like(self.distance_travelled)
         self.total_lateness = torch.zeros_like(self.distance_travelled)
         self.accumulated_overdue = torch.zeros_like(self.distance_travelled)
+        self.exploration_cell_count = torch.zeros_like(self.completed_tasks)
+        self.stationary_time = torch.zeros(shape, dtype=dtype, device=self.device)
+        grid_size = self.config.reward.exploration_grid_size
+        self.exploration_visits = torch.zeros(
+            (self.num_envs, self.max_drones, grid_size * grid_size),
+            dtype=torch.bool,
+            device=self.device,
+        )
+        initial_cells = self._exploration_cell_indices()
+        self.exploration_visits.scatter_(
+            2,
+            initial_cells.unsqueeze(-1),
+            self.scenario_batch.drone_mask.unsqueeze(-1),
+        )
         observation = self._observation()
         return observation, {"seeds": self._seeds, "metrics": self.metrics()}
 
@@ -133,6 +152,21 @@ class TensorDroneEnv:
         target_before = self._current_target()
         deadline_before = self._current_task_value(self.scenario_batch.task_deadline)
         generation_time_before = self._current_task_value(self.scenario_batch.task_generation_time)
+        payload_before = self._current_task_value(self.scenario_batch.task_payload)
+        priority_before = self._current_task_value(self.scenario_batch.task_priority)
+        effective_payload = torch.where(
+            task_valid_before, payload_before, torch.zeros_like(payload_before)
+        )
+        payload_ratio = effective_payload / dynamics.payload_reference_kg
+        payload_performance_scale = (1.0 / (1.0 + payload_ratio)).clamp_min(
+            dynamics.minimum_payload_performance_scale
+        )
+        priority_weight = 1.0 + self.config.reward.priority_weight * (
+            priority_before - 1.0
+        ).clamp_min(0.0)
+        priority_weight = torch.where(
+            task_valid_before, priority_weight, torch.ones_like(priority_weight)
+        )
         distance_before = torch.linalg.vector_norm(
             target_before[:, :, :2] - self.positions[:, :, :2], dim=-1
         )
@@ -194,9 +228,13 @@ class TensorDroneEnv:
         )
 
         target_yaw = torch.atan2(torch.sin(actions[:, :, 0]), torch.cos(actions[:, :, 0]))
-        target_horizontal_speed = actions[:, :, 1].clamp(0.0, dynamics.horizontal_speed_max)
-        target_vertical_speed = actions[:, :, 2].clamp(
-            -dynamics.vertical_speed_max, dynamics.vertical_speed_max
+        target_horizontal_speed = torch.minimum(
+            actions[:, :, 1].clamp_min(0.0),
+            dynamics.horizontal_speed_max * payload_performance_scale,
+        )
+        vertical_limit = dynamics.vertical_speed_max * payload_performance_scale
+        target_vertical_speed = torch.maximum(
+            torch.minimum(actions[:, :, 2], vertical_limit), -vertical_limit
         )
         idle = (self.phase == FlightPhase.GROUND) | ~live_drone
         target_vertical_speed = torch.where(
@@ -221,13 +259,16 @@ class TensorDroneEnv:
         horizontal_delta = desired_horizontal_velocity - self.velocities[:, :, :2]
         horizontal_delta_norm = torch.linalg.vector_norm(horizontal_delta, dim=-1, keepdim=True)
         horizontal_scale = torch.clamp(
-            dynamics.horizontal_acceleration_max * self.dt / horizontal_delta_norm.clamp_min(1e-6),
+            dynamics.horizontal_acceleration_max
+            * payload_performance_scale.unsqueeze(-1)
+            * self.dt
+            / horizontal_delta_norm.clamp_min(1e-6),
             max=1.0,
         )
         new_horizontal_velocity = self.velocities[:, :, :2] + horizontal_delta * horizontal_scale
         vertical_delta = (target_vertical_speed - self.velocities[:, :, 2]).clamp(
-            -dynamics.vertical_acceleration_max * self.dt,
-            dynamics.vertical_acceleration_max * self.dt,
+            -dynamics.vertical_acceleration_max * payload_performance_scale * self.dt,
+            dynamics.vertical_acceleration_max * payload_performance_scale * self.dt,
         )
         new_vertical_velocity = self.velocities[:, :, 2] + vertical_delta
         self.velocities = torch.cat(
@@ -240,6 +281,38 @@ class TensorDroneEnv:
         previous_positions = self.positions.clone()
         self.positions = self.positions + self.velocities * self.dt
         distance_moved = torch.linalg.vector_norm(self.positions - previous_positions, dim=-1)
+        reward_config = self.config.reward
+        active_task_drone = task_valid_before & live_drone
+        exploration_cells = self._exploration_cell_indices()
+        cell_was_visited = torch.gather(
+            self.exploration_visits, 2, exploration_cells.unsqueeze(-1)
+        ).squeeze(-1)
+        new_exploration_cell = active_task_drone & ~cell_was_visited
+        self.exploration_visits.scatter_(
+            2,
+            exploration_cells.unsqueeze(-1),
+            (cell_was_visited | active_task_drone).unsqueeze(-1),
+        )
+        self.exploration_cell_count += new_exploration_cell.sum(dim=1)
+        distance_after_motion = torch.linalg.vector_norm(
+            target_before[:, :, :2] - self.positions[:, :, :2], dim=-1
+        )
+        per_drone_progress = distance_before - distance_after_motion
+        vertical_movement = (self.positions[:, :, 2] - previous_positions[:, :, 2]).abs()
+        meaningful_activity = (
+            new_exploration_cell
+            | (per_drone_progress >= reward_config.movement_epsilon)
+            | (vertical_movement >= reward_config.movement_epsilon)
+        )
+        self.stationary_time = torch.where(
+            active_task_drone & ~meaningful_activity,
+            self.stationary_time + self.dt,
+            torch.zeros_like(self.stationary_time),
+        )
+        stagnation_excess = (
+            self.stationary_time - reward_config.stagnation_grace_seconds
+        ).clamp_min(0.0)
+        stagnating = active_task_drone & (stagnation_excess > 0.0)
 
         target_after_motion = self._current_target()
         landing_distance = torch.linalg.vector_norm(
@@ -283,10 +356,14 @@ class TensorDroneEnv:
         )
 
         horizontal_speed = torch.linalg.vector_norm(self.velocities[:, :, :2], dim=-1)
-        energy_delta = self.dt * (
-            self.config.energy.base_rate
-            + self.config.energy.horizontal_rate * horizontal_speed.square()
-            + self.config.energy.vertical_rate * self.velocities[:, :, 2].abs()
+        energy_delta = (
+            self.dt
+            * (
+                self.config.energy.base_rate
+                + self.config.energy.horizontal_rate * horizontal_speed.square()
+                + self.config.energy.vertical_rate * self.velocities[:, :, 2].abs()
+            )
+            * (1.0 + payload_ratio)
         )
         airborne = (self.phase != FlightPhase.GROUND) & live_drone
         energy_delta = torch.where(airborne, energy_delta, torch.zeros_like(energy_delta))
@@ -364,21 +441,23 @@ class TensorDroneEnv:
             | time_terminal
         )
 
-        distance_after = torch.linalg.vector_norm(
-            target_before[:, :, :2] - self.positions[:, :, :2], dim=-1
-        )
-        progress = torch.where(task_valid_before, distance_before - distance_after, 0.0).sum(dim=1)
-        reward_config = self.config.reward
+        weighted_progress = per_drone_progress * priority_weight
+        weighted_completion = touchdown * priority_weight
+        weighted_overdue = current_overdue * priority_weight
+        weighted_lateness = task_lateness * priority_weight
+        progress = torch.where(task_valid_before, weighted_progress, 0.0).sum(dim=1)
         reward = (
             reward_config.progress * progress
-            + reward_config.completion * touchdown.sum(dim=1)
+            + reward_config.completion * weighted_completion.sum(dim=1)
+            + reward_config.exploration * new_exploration_cell.sum(dim=1)
             - reward_config.collision * collision.any(dim=1)
             - reward_config.altitude_violation * safety_events.altitude_violation.any(dim=1)
             - reward_config.boundary_violation * safety_events.boundary_violation.any(dim=1)
             - reward_config.time * self.dt
             - reward_config.energy * energy_delta.sum(dim=1)
-            - reward_config.overdue * current_overdue.sum(dim=1) * self.dt
-            - reward_config.late_delivery * task_lateness.sum(dim=1)
+            - reward_config.overdue * weighted_overdue.sum(dim=1) * self.dt
+            - reward_config.late_delivery * weighted_lateness.sum(dim=1)
+            - reward_config.stagnation * stagnation_excess.sum(dim=1) * self.dt
         ).to(self.maps.bounds.dtype)
 
         events = safety_events.as_dict()
@@ -392,6 +471,11 @@ class TensorDroneEnv:
                 "task_lateness": task_lateness,
                 "current_overdue": current_overdue,
                 "energy_depleted": energy_depleted,
+                "new_exploration_cell": new_exploration_cell,
+                "stagnating": stagnating,
+                "stationary_time": self.stationary_time,
+                "payload_kg": effective_payload,
+                "priority_weight": priority_weight,
                 "episode_complete": all_tasks_complete,
                 "timeout": time_terminal,
             }
@@ -434,6 +518,22 @@ class TensorDroneEnv:
         self.task_started = torch.where(
             task_select, torch.zeros_like(self.task_started), self.task_started
         )
+        self.stationary_time = torch.where(
+            drone_select, torch.zeros_like(self.stationary_time), self.stationary_time
+        )
+        visit_select = done_mask[:, None, None]
+        self.exploration_visits = torch.where(
+            visit_select, torch.zeros_like(self.exploration_visits), self.exploration_visits
+        )
+        initial_cells = self._exploration_cell_indices()
+        initial_visited = torch.gather(
+            self.exploration_visits, 2, initial_cells.unsqueeze(-1)
+        ).squeeze(-1)
+        self.exploration_visits.scatter_(
+            2,
+            initial_cells.unsqueeze(-1),
+            (initial_visited | (self.scenario_batch.drone_mask & done_mask[:, None])).unsqueeze(-1),
+        )
         for attribute in (
             "elapsed_time",
             "step_count",
@@ -450,6 +550,7 @@ class TensorDroneEnv:
             "flight_time",
             "total_lateness",
             "accumulated_overdue",
+            "exploration_cell_count",
         ):
             value = getattr(self, attribute)
             setattr(self, attribute, torch.where(done_mask, torch.zeros_like(value), value))
@@ -476,6 +577,7 @@ class TensorDroneEnv:
             "distance_travelled": self.distance_travelled,
             "energy_consumed": self.energy_consumed,
             "flight_time": self.flight_time,
+            "exploration_cell_count": self.exploration_cell_count,
         }
 
     def snapshot(self, env_index: int = 0) -> dict[str, Any]:
@@ -555,9 +657,17 @@ class TensorDroneEnv:
         horizontal_distance = torch.linalg.vector_norm(relative[:, :, :2], dim=-1)
         map_diagonal = torch.linalg.vector_norm(bounds[:, 2:] - bounds[:, :2], dim=-1)
         normalized_distance = (horizontal_distance / map_diagonal[:, None]).unsqueeze(-1)
+        payload = self._current_task_value(self.scenario_batch.task_payload)
+        payload = torch.where(task_valid, payload, torch.zeros_like(payload))
+        normalized_payload = (payload / dynamics.payload_reference_kg).clamp(0.0, 2.0).unsqueeze(-1)
+        priority = self._current_task_value(self.scenario_batch.task_priority)
+        priority = torch.where(task_valid, priority, torch.zeros_like(priority))
+        normalized_priority = (
+            (priority / self.config.priority_normalization).clamp(0.0, 1.0).unsqueeze(-1)
+        )
         deadline = self._current_task_value(self.scenario_batch.task_deadline)
         episode_duration = self.config.max_episode_steps * self.dt
-        remaining = ((deadline - self.elapsed_time[:, None]) / episode_duration).clamp(0.0, 1.0)
+        remaining = ((deadline - self.elapsed_time[:, None]) / episode_duration).clamp(-1.0, 1.0)
         remaining = torch.where(task_valid, remaining, torch.zeros_like(remaining)).unsqueeze(-1)
         altitude_margin = (
             (dynamics.altitude_limit - position[:, :, 2]) / dynamics.altitude_limit
@@ -572,6 +682,8 @@ class TensorDroneEnv:
                 energy,
                 normalized_relative,
                 normalized_distance,
+                normalized_payload,
+                normalized_priority,
                 remaining,
                 altitude_margin,
             ),
@@ -624,6 +736,19 @@ class TensorDroneEnv:
             raise ValueError(f"actions must be on {self.device}, got {actions.device}")
         if not actions.is_floating_point():
             raise TypeError("actions must be floating point")
+
+    def _exploration_cell_indices(self) -> Tensor:
+        grid_size = self.config.reward.exploration_grid_size
+        bounds = self.maps.bounds
+        normalized_x = (self.positions[:, :, 0] - bounds[:, None, 0]) / (
+            bounds[:, None, 2] - bounds[:, None, 0]
+        )
+        normalized_y = (self.positions[:, :, 1] - bounds[:, None, 1]) / (
+            bounds[:, None, 3] - bounds[:, None, 1]
+        )
+        cell_x = (normalized_x * grid_size).floor().long().clamp(0, grid_size - 1)
+        cell_y = (normalized_y * grid_size).floor().long().clamp(0, grid_size - 1)
+        return cell_y * grid_size + cell_x
 
 
 def _resolve_device(device: str | torch.device) -> torch.device:

@@ -84,12 +84,13 @@ class TensorSimulatorTests(unittest.TestCase):
 
         self.assertEqual(seed, 7)
         self.assertEqual(tuple(observation["map_feat"].shape), (1, 4, 64, 64))
-        self.assertEqual(tuple(next_observation["drones"].shape), (1, 2, 20))
+        self.assertEqual(tuple(next_observation["drones"].shape), (1, 2, 22))
         self.assertEqual(tuple(reward.shape), (1,))
         self.assertEqual(tuple(done.shape), (1,))
         self.assertEqual(env.phase.tolist(), [[FlightPhase.TAKEOFF, FlightPhase.TAKEOFF]])
         self.assertGreater(env.positions[0, 0, 0].item(), 20.0)
-        self.assertAlmostEqual(env.velocities[0, 0, 2].item(), 0.3, places=5)
+        self.assertGreater(env.velocities[0, 0, 2].item(), 0.0)
+        self.assertLessEqual(env.velocities[0, 0, 2].item(), 0.3)
         self.assertIn("events", info)
 
     def test_rule_baseline_completes_empty_map_task(self) -> None:
@@ -188,7 +189,10 @@ class TensorSimulatorTests(unittest.TestCase):
         scenario = FleetScenario(empty_map(), (0,), (task,))
         env = TensorDroneEnv([scenario], device="cpu")
         observation, _ = env.reset()
-        self.assertEqual(observation["drones"][0, 0, 14:18].tolist(), [0.0, 0.0, 0.0, 0.0])
+        self.assertEqual(
+            observation["drones"][0, 0, 14:20].tolist(),
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
         actions = torch.tensor([[[0.0, 5.0, 2.0]]])
         for _step in range(20):
             env.step(actions)
@@ -197,6 +201,50 @@ class TensorSimulatorTests(unittest.TestCase):
         observation, _, _, _ = env.step(actions)
         self.assertEqual(env.phase.item(), FlightPhase.TAKEOFF)
         self.assertGreater(observation["drones"][0, 0, 17].item(), 0.0)
+        self.assertGreater(observation["drones"][0, 0, 18].item(), 0.0)
+        self.assertGreater(observation["drones"][0, 0, 19].item(), 0.0)
+
+    def test_payload_reduces_performance_and_is_observable(self) -> None:
+        light = FleetScenario(
+            empty_map(),
+            (0,),
+            (TransportTask(0, 0, 1, payload_kg=1.0, priority=1, drone_id=0),),
+        )
+        heavy = FleetScenario(
+            empty_map(),
+            (0,),
+            (TransportTask(0, 0, 1, payload_kg=5.0, priority=3, drone_id=0),),
+        )
+        env = TensorDroneEnv([light, heavy], device="cpu")
+        observation, _ = env.reset()
+        self.assertAlmostEqual(observation["drones"][0, 0, 18].item(), 0.2, places=5)
+        self.assertAlmostEqual(observation["drones"][1, 0, 18].item(), 1.0, places=5)
+        self.assertLess(
+            observation["drones"][0, 0, 19].item(),
+            observation["drones"][1, 0, 19].item(),
+        )
+        actions = torch.tensor([[[0.0, 20.0, 5.0]], [[0.0, 20.0, 5.0]]])
+        env.step(actions)
+        light_speed = torch.linalg.vector_norm(env.velocities[0, 0]).item()
+        heavy_speed = torch.linalg.vector_norm(env.velocities[1, 0]).item()
+        self.assertGreater(light_speed, heavy_speed)
+        self.assertGreater(env.energy_consumed[1].item(), env.energy_consumed[0].item())
+
+    def test_priority_increases_completion_reward(self) -> None:
+        scenarios = [
+            FleetScenario(
+                empty_map(),
+                (0,),
+                (TransportTask(0, 0, 1, priority=priority, drone_id=0),),
+            )
+            for priority in (1, 3)
+        ]
+        env = TensorDroneEnv(scenarios, device="cpu")
+        env.positions[:, 0] = torch.tensor([180.0, 20.0, 0.2])
+        env.phase[:, 0] = FlightPhase.CRUISE
+        _, reward, _, info = env.step(torch.tensor([[[0.0, 0.0, -1.0]], [[0.0, 0.0, -1.0]]]))
+        self.assertGreater(info["events"]["priority_weight"][1, 0].item(), 1.0)
+        self.assertGreater(reward[1].item(), reward[0].item() + 40.0)
 
     def test_later_delivery_receives_larger_penalty(self) -> None:
         task = TransportTask(0, 0, 1, deadline=1.0, drone_id=0)
@@ -217,6 +265,18 @@ class TensorSimulatorTests(unittest.TestCase):
         self.assertGreater(late_metrics["total_lateness"].item(), 4.0)
         self.assertGreater(late_info["events"]["task_lateness"].item(), 4.0)
 
+    def test_exploration_beats_stagnation_after_grace_period(self) -> None:
+        scenario = generate_scenario(empty_map(), 1, 1, seed=2)
+        env = TensorDroneEnv([scenario, scenario], device="cpu")
+        env.positions[:, 0] = torch.tensor([24.99, 20.0, 10.0])
+        env.phase[:, 0] = FlightPhase.CRUISE
+        env.stationary_time[0, 0] = env.config.reward.stagnation_grace_seconds
+        actions = torch.tensor([[[0.0, 0.0, 0.0]], [[0.0, 5.0, 0.0]]])
+        _, reward, _, info = env.step(actions)
+        self.assertTrue(info["events"]["stagnating"][0, 0].item())
+        self.assertTrue(info["events"]["new_exploration_cell"][1, 0].item())
+        self.assertGreater(reward[1].item(), reward[0].item())
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_cuda_parallel_step(self) -> None:
         scenarios = [generate_scenario(empty_map(), 4, 2, seed) for seed in range(16)]
@@ -225,7 +285,7 @@ class TensorSimulatorTests(unittest.TestCase):
         for _step in range(20):
             observation, _, _, _ = env.step(controller.act(env))
         self.assertEqual(observation["drones"].device.type, "cuda")
-        self.assertEqual(tuple(observation["drones"].shape), (16, 4, 20))
+        self.assertEqual(tuple(observation["drones"].shape), (16, 4, 22))
         self.assertTrue(torch.isfinite(observation["drones"]).all().item())
 
 

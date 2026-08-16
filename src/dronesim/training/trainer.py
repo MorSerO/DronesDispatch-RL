@@ -40,12 +40,15 @@ class PPOTrainer:
         self.update_index = 0
         self.stage_index = 0
         self.stage_steps = 0
+        self.promotion_qualification_steps = 0
+        self.map_refresh_index = 0
+        self.stop_requested = False
         self.last_checkpoint_steps = 0
         self.recent_success: deque[float] = deque(maxlen=200)
         self.recent_collision: deque[float] = deque(maxlen=200)
         self.recent_lateness: deque[float] = deque(maxlen=200)
         self.env = self._build_stage_env()
-        self.observation, _ = self.env.reset(config.seed)
+        self.observation, _ = self.env.reset(self._stage_seed())
         self.minibatch_size = self._resolve_minibatch_size()
         self.buffer = self._new_buffer()
 
@@ -53,9 +56,12 @@ class PPOTrainer:
         started = time.perf_counter()
         print(
             f"model_parameters={self.model.parameter_count:,} device={self.device} "
-            f"num_envs={self.config.num_envs} minibatch={self.minibatch_size}"
+            f"num_envs={self.config.num_envs} rollout={self.config.ppo.rollout_steps} "
+            f"batch_steps={self.config.ppo.rollout_steps * self.config.num_envs} "
+            f"minibatch={self.minibatch_size} amp={self.ppo.amp_enabled} "
+            f"amp_dtype={self.config.ppo.amp_dtype}"
         )
-        while self.global_steps < self.config.ppo.total_env_steps:
+        while self.global_steps < self.config.ppo.total_env_steps and not self.stop_requested:
             if max_updates is not None and self.update_index >= max_updates:
                 break
             rollout_started = time.perf_counter()
@@ -69,6 +75,7 @@ class PPOTrainer:
             self.stage_steps += batch_steps
             self.update_index += 1
             learning_rate = self.ppo.set_progress(self.global_steps)
+            promotion_reason = self._assess_curriculum(batch_steps)
             self._log_update(
                 update_metrics,
                 rollout_seconds,
@@ -82,12 +89,19 @@ class PPOTrainer:
                 >= self.config.ppo.checkpoint_interval_steps
             ):
                 self.save_checkpoint()
-            if self._should_advance_stage():
-                self._advance_stage()
+            if promotion_reason is not None:
+                self._advance_stage(promotion_reason)
+            elif self._should_refresh_maps():
+                self._refresh_stage_maps()
         if save_final_checkpoint:
             self.save_checkpoint(self.checkpoint_dir / "final.pt")
         self.writer.close()
         self.env.close()
+
+    def request_stop(self) -> None:
+        """Finish the current update and save a final checkpoint."""
+
+        self.stop_requested = True
 
     def _collect_rollout(self) -> None:
         self.model.eval()
@@ -174,6 +188,11 @@ class PPOTrainer:
             "recent_success": success,
             "recent_collision": collision,
             "recent_lateness": lateness,
+            "promotion_qualification_steps": self.promotion_qualification_steps,
+            "promotion_hold_steps": stage.promotion_hold_steps,
+            "promotion_progress": min(
+                self.promotion_qualification_steps / stage.promotion_hold_steps, 1.0
+            ),
             "wall_seconds": time.perf_counter() - training_started,
         }
         for key, value in values.items():
@@ -183,45 +202,89 @@ class PPOTrainer:
             stream.write(json.dumps(values, ensure_ascii=False) + "\n")
         if self.update_index % self.config.ppo.log_interval_updates == 0:
             print(
-                f"steps={self.global_steps:,} stage={stage.name} "
+                f"steps={self.global_steps:,}/{self.config.ppo.total_env_steps:,} "
+                f"update={self.update_index} stage={stage.name} "
+                f"stage_steps={self.stage_steps:,} "
                 f"sps={values['samples_per_second']:.0f} "
                 f"loss_pi={metrics.policy_loss:.3f} loss_v={metrics.value_loss:.3f} "
-                f"kl={metrics.approximate_kl:.4f} success={success:.3f}"
+                f"entropy={metrics.entropy:.3f} kl={metrics.approximate_kl:.4f} "
+                f"clip={metrics.clip_fraction:.3f} grad={metrics.grad_norm:.3f} "
+                f"lr={learning_rate:.2e} success={success:.3f} "
+                f"collision={collision:.3f} lateness={lateness:.1f}s "
+                f"qual={self.promotion_qualification_steps:,}/{stage.promotion_hold_steps:,}"
             )
 
-    def _should_advance_stage(self) -> bool:
+    def _assess_curriculum(self, batch_steps: int) -> str | None:
         if self.stage_index >= len(self.config.curriculum) - 1:
-            return False
+            self.promotion_qualification_steps = 0
+            return None
         stage = self.config.curriculum[self.stage_index]
         enough_episodes = len(self.recent_success) >= min(50, self.config.num_envs)
-        reached_quality = (
+        metric_met = (
             self.stage_steps >= stage.min_env_steps
             and enough_episodes
             and _mean(self.recent_success) >= stage.success_threshold
         )
-        return reached_quality or self.stage_steps >= stage.max_env_steps
+        if metric_met:
+            self.promotion_qualification_steps += batch_steps
+        else:
+            self.promotion_qualification_steps = 0
+        if self.promotion_qualification_steps >= stage.promotion_hold_steps:
+            return "sustained_quality"
+        if stage.max_env_steps > 0 and self.stage_steps >= stage.max_env_steps:
+            return "safety_limit"
+        return None
 
-    def _advance_stage(self) -> None:
+    def _advance_stage(self, reason: str) -> None:
+        previous_stage = self.config.curriculum[self.stage_index]
+        previous_success = _mean(self.recent_success)
+        qualified_steps = self.promotion_qualification_steps
         self.save_checkpoint()
         self.env.close()
         self.stage_index += 1
         self.stage_steps = 0
+        self.promotion_qualification_steps = 0
+        self.map_refresh_index = 0
         self.recent_success.clear()
         self.recent_collision.clear()
         self.recent_lateness.clear()
         self.env = self._build_stage_env()
-        self.observation, _ = self.env.reset(self.config.seed + self.stage_index * 100_000)
+        self.observation, _ = self.env.reset(self._stage_seed())
         self.buffer = self._new_buffer()
-        print(f"advanced_to_stage={self.config.curriculum[self.stage_index].name}")
+        print(
+            f"advanced_to_stage={self.config.curriculum[self.stage_index].name} "
+            f"from={previous_stage.name} reason={reason} success={previous_success:.3f} "
+            f"threshold={previous_stage.success_threshold:.3f} "
+            f"sustained_steps={qualified_steps:,}"
+        )
+
+    def _should_refresh_maps(self) -> bool:
+        next_refresh = (self.map_refresh_index + 1) * self.config.map_refresh_interval_steps
+        return self.stage_steps >= next_refresh
+
+    def _refresh_stage_maps(self) -> None:
+        self.env.close()
+        self.map_refresh_index += 1
+        self.env = self._build_stage_env()
+        seed = self._stage_seed()
+        self.observation, _ = self.env.reset(seed)
+        self.buffer = self._new_buffer()
+        print(
+            f"refreshed_maps stage={self.config.curriculum[self.stage_index].name} "
+            f"batch={self.map_refresh_index} seed={seed}"
+        )
 
     def _build_stage_env(self):
         stage = self.config.curriculum[self.stage_index]
         return build_curriculum_env(
             stage,
             self.config.num_envs,
-            self.config.seed + self.stage_index * 100_000,
+            self._stage_seed(),
             self.device,
         )
+
+    def _stage_seed(self) -> int:
+        return self.config.seed + self.stage_index * 100_000 + self.map_refresh_index * 10_000_000
 
     def _new_buffer(self) -> RolloutBuffer:
         return RolloutBuffer(
@@ -253,6 +316,8 @@ class PPOTrainer:
             "update_index": self.update_index,
             "stage_index": self.stage_index,
             "stage_steps": self.stage_steps,
+            "promotion_qualification_steps": self.promotion_qualification_steps,
+            "map_refresh_index": self.map_refresh_index,
             "torch_rng": torch.get_rng_state(),
             "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
         }
@@ -260,6 +325,7 @@ class PPOTrainer:
         torch.save(state, temporary)
         temporary.replace(destination)
         self.last_checkpoint_steps = self.global_steps
+        print(f"checkpoint_saved={destination} steps={self.global_steps:,}")
         return destination
 
     def load_checkpoint(self, path: str | Path) -> None:
@@ -269,12 +335,15 @@ class PPOTrainer:
         self.global_steps = int(state["global_steps"])
         self.update_index = int(state["update_index"])
         loaded_stage = int(state["stage_index"])
+        loaded_refresh = int(state.get("map_refresh_index", 0))
         self.stage_steps = int(state["stage_steps"])
-        if loaded_stage != self.stage_index:
+        self.promotion_qualification_steps = int(state.get("promotion_qualification_steps", 0))
+        if loaded_stage != self.stage_index or loaded_refresh != self.map_refresh_index:
             self.env.close()
             self.stage_index = loaded_stage
+            self.map_refresh_index = loaded_refresh
             self.env = self._build_stage_env()
-            self.observation, _ = self.env.reset(self.config.seed + self.stage_index * 100_000)
+            self.observation, _ = self.env.reset(self._stage_seed())
             self.buffer = self._new_buffer()
         torch.set_rng_state(state["torch_rng"].cpu())
         if state.get("cuda_rng") is not None and torch.cuda.is_available():

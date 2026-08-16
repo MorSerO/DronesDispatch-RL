@@ -1,11 +1,12 @@
 seed: 42
 device: auto
 num_envs: 64
+map_refresh_interval_steps: 2000000
 run_dir: artifacts/training/cloud-brain-20m
 
 model:
   map_channels: 4
-  drone_state_size: 20
+  drone_state_size: 22
   d_model: 512
   num_layers: 6
   num_heads: 8
@@ -39,7 +40,8 @@ ppo:
   checkpoint_interval_steps: 5000000
   log_interval_updates: 1
 
-# 难度采用小步增长。达到成功率阈值且满足最少步数后晋级；未达到时在最大步数处强制晋级。
+# 每次 PPO 更新都考核最近 200 个 episode。成功率连续满足 promotion_hold_steps 才晋级；
+# 跌破阈值会清零连续计数。max_env_steps=0 表示不按固定预算强制晋级。
 curriculum:
   - name: C0_wait_liftoff
     map_size: 120
@@ -52,7 +54,8 @@ curriculum:
     episode_seconds: 180
     success_threshold: 0.97
     min_env_steps: 5000000
-    max_env_steps: 15000000
+    promotion_hold_steps: 1000000
+    max_env_steps: 0
 
   - name: C1_single_open
     map_size: 180
@@ -65,7 +68,8 @@ curriculum:
     episode_seconds: 300
     success_threshold: 0.96
     min_env_steps: 8000000
-    max_env_steps: 20000000
+    promotion_hold_steps: 1000000
+    max_env_steps: 0
 
   - name: C2_pair_sparse
     map_size: 250
@@ -78,7 +82,8 @@ curriculum:
     episode_seconds: 420
     success_threshold: 0.94
     min_env_steps: 10000000
-    max_env_steps: 25000000
+    promotion_hold_steps: 1500000
+    max_env_steps: 0
 
   - name: C3_four_drones
     map_size: 350
@@ -91,7 +96,8 @@ curriculum:
     episode_seconds: 540
     success_threshold: 0.92
     min_env_steps: 15000000
-    max_env_steps: 30000000
+    promotion_hold_steps: 1500000
+    max_env_steps: 0
 
   - name: C4_small_city
     map_size: 450
@@ -104,7 +110,8 @@ curriculum:
     episode_seconds: 660
     success_threshold: 0.90
     min_env_steps: 18000000
-    max_env_steps: 35000000
+    promotion_hold_steps: 2000000
+    max_env_steps: 0
 
   - name: C5_ten_drones
     map_size: 600
@@ -120,7 +127,8 @@ curriculum:
     episode_seconds: 780
     success_threshold: 0.88
     min_env_steps: 22000000
-    max_env_steps: 40000000
+    promotion_hold_steps: 2000000
+    max_env_steps: 0
 
   - name: C6_sixteen_drones
     map_size: 750
@@ -136,7 +144,8 @@ curriculum:
     episode_seconds: 900
     success_threshold: 0.86
     min_env_steps: 26000000
-    max_env_steps: 45000000
+    promotion_hold_steps: 2500000
+    max_env_steps: 0
 
   - name: C7_twenty_four_drones
     map_size: 900
@@ -152,7 +161,8 @@ curriculum:
     episode_seconds: 1050
     success_threshold: 0.84
     min_env_steps: 30000000
-    max_env_steps: 50000000
+    promotion_hold_steps: 3000000
+    max_env_steps: 0
 
   - name: C8_thirty_two_drones
     map_size: 1000
@@ -168,7 +178,8 @@ curriculum:
     episode_seconds: 1200
     success_threshold: 0.82
     min_env_steps: 35000000
-    max_env_steps: 60000000
+    promotion_hold_steps: 3000000
+    max_env_steps: 0
 
   - name: C9_forty_eight_drones
     map_size: 1100
@@ -184,7 +195,8 @@ curriculum:
     episode_seconds: 1350
     success_threshold: 0.80
     min_env_steps: 40000000
-    max_env_steps: 70000000
+    promotion_hold_steps: 4000000
+    max_env_steps: 0
 
   - name: C10_sixty_four_drones
     map_size: 1200
@@ -200,4 +212,5 @@ curriculum:
     episode_seconds: 1500
     success_threshold: 0.78
     min_env_steps: 50000000
-    max_env_steps: 90000000
+    promotion_hold_steps: 4000000
+    max_env_steps: 0

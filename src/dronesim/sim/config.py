@@ -18,6 +18,8 @@ class DynamicsConfig:
     liftoff_vertical_speed_threshold: float = 0.05
     touchdown_height_tolerance: float = 0.25
     pad_radius: float = 6.0
+    payload_reference_kg: float = 5.0
+    minimum_payload_performance_scale: float = 0.35
 
     def __post_init__(self) -> None:
         for name in self.__dataclass_fields__:
@@ -74,6 +76,36 @@ class RewardConfig:
     energy: float = 0.02
     overdue: float = 0.05
     late_delivery: float = 1.0
+    exploration: float = 0.05
+    stagnation: float = 0.02
+    stagnation_grace_seconds: float = 2.0
+    movement_epsilon: float = 0.02
+    exploration_grid_size: int = 16
+    priority_weight: float = 0.25
+
+    def __post_init__(self) -> None:
+        if (
+            min(
+                self.progress,
+                self.completion,
+                self.collision,
+                self.altitude_violation,
+                self.boundary_violation,
+                self.time,
+                self.energy,
+                self.overdue,
+                self.late_delivery,
+                self.exploration,
+                self.stagnation,
+                self.stagnation_grace_seconds,
+                self.movement_epsilon,
+                self.priority_weight,
+            )
+            < 0
+        ):
+            raise ValueError("reward coefficients cannot be negative")
+        if self.exploration_grid_size <= 0:
+            raise ValueError("exploration_grid_size must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,7 +118,12 @@ class SimulatorConfig:
     validate_actions: bool = False
     map_grid_size: int = 64
     raster_chunk_size: int = 32
+    priority_normalization: float = 9.0
 
     def __post_init__(self) -> None:
-        if self.max_episode_steps <= 0 or self.map_grid_size <= 0:
+        if (
+            self.max_episode_steps <= 0
+            or self.map_grid_size <= 0
+            or self.priority_normalization <= 0
+        ):
             raise ValueError("episode and grid sizes must be positive")

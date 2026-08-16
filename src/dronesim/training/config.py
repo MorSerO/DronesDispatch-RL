@@ -12,7 +12,7 @@ import yaml
 @dataclass(frozen=True, slots=True)
 class ModelConfig:
     map_channels: int = 4
-    drone_state_size: int = 20
+    drone_state_size: int = 22
     d_model: int = 512
     num_layers: int = 6
     num_heads: int = 8
@@ -101,7 +101,8 @@ class CurriculumStage:
     episode_seconds: float = 900.0
     success_threshold: float = 0.9
     min_env_steps: int = 5_000_000
-    max_env_steps: int = 40_000_000
+    promotion_hold_steps: int = 2_000_000
+    max_env_steps: int = 0
 
     def __post_init__(self) -> None:
         if (
@@ -113,14 +114,20 @@ class CurriculumStage:
                 self.max_active_tasks,
                 self.deadline_per_leg,
                 self.episode_seconds,
-                self.min_env_steps,
-                self.max_env_steps,
             )
             <= 0
         ):
             raise ValueError(f"invalid curriculum stage {self.name}")
-        if self.buildings < 0 or self.no_fly_zones < 0:
-            raise ValueError("obstacle counts cannot be negative")
+        if (
+            self.buildings < 0
+            or self.no_fly_zones < 0
+            or self.min_env_steps < 0
+            or self.promotion_hold_steps <= 0
+            or self.max_env_steps < 0
+        ):
+            raise ValueError("invalid obstacle counts or curriculum step settings")
+        if self.max_env_steps and self.max_env_steps <= self.min_env_steps:
+            raise ValueError("max_env_steps must exceed min_env_steps or be 0 to disable it")
         if not 0.0 < self.success_threshold <= 1.0:
             raise ValueError("success_threshold must be in (0, 1]")
 
@@ -130,14 +137,15 @@ class TrainingConfig:
     seed: int = 42
     device: str = "auto"
     num_envs: int = 64
+    map_refresh_interval_steps: int = 2_000_000
     run_dir: str = "artifacts/training/cloud-brain-20m"
     model: ModelConfig = field(default_factory=ModelConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
     curriculum: tuple[CurriculumStage, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
-        if self.num_envs <= 0:
-            raise ValueError("num_envs must be positive")
+        if self.num_envs <= 0 or self.map_refresh_interval_steps <= 0:
+            raise ValueError("num_envs and map_refresh_interval_steps must be positive")
         if not self.curriculum:
             raise ValueError("at least one curriculum stage is required")
 
@@ -155,6 +163,7 @@ def load_training_config(path: str | Path) -> TrainingConfig:
         seed=int(data.get("seed", 42)),
         device=str(data.get("device", "auto")),
         num_envs=int(data.get("num_envs", 64)),
+        map_refresh_interval_steps=int(data.get("map_refresh_interval_steps", 2_000_000)),
         run_dir=str(data.get("run_dir", "artifacts/training/cloud-brain-20m")),
         model=ModelConfig(**data.get("model", {})),
         ppo=PPOConfig(**data.get("ppo", {})),

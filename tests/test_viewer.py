@@ -8,9 +8,11 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+from matplotlib.backend_bases import ResizeEvent
+
 from dronesim.maps import ManualMapBuilder, MapBounds
 from dronesim.maps.models import Pad
-from dronesim.sim import TensorDroneEnv, generate_scenario
+from dronesim.sim import TensorDroneEnv, TransportTask, generate_scenario, load_scenario
 from dronesim.viewer.editor import MapEditor
 from dronesim.viewer.recording import TrajectoryRecorder, load_recording
 from dronesim.viewer.viewer import MatplotlibViewer
@@ -55,6 +57,82 @@ class ViewerAndRecordingTests(unittest.TestCase):
             editor.figure.clf()
             self.assertTrue(map_path.exists())
             self.assertTrue(task_path.exists())
+
+    def test_editor_saves_and_reloads_full_timed_scenario(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "manual.json"
+            editor = MapEditor(MapBounds(0, 0, 100, 100), output)
+            editor.pads.extend((Pad(0, 10, 10), Pad(1, 90, 90)))
+            editor.drone_pad_ids.append(0)
+            editor.tasks.append(
+                TransportTask(
+                    0,
+                    0,
+                    1,
+                    payload_kg=2.5,
+                    deadline=120.0,
+                    priority=3,
+                    drone_id=0,
+                    generation_time=20.0,
+                )
+            )
+            editor.save()
+            scenario_path = editor.last_scenario_path
+            editor.figure.clf()
+            self.assertIsNotNone(scenario_path)
+            loaded = load_scenario(scenario_path)
+            self.assertEqual(loaded.drone_pad_ids, (0,))
+            self.assertEqual(loaded.tasks[0].generation_time, 20.0)
+            self.assertEqual(loaded.tasks[0].deadline, 120.0)
+
+            reopened = MapEditor.from_scenario(scenario_path)
+            self.assertEqual(reopened.drone_pad_ids, [0])
+            self.assertEqual(len(reopened.tasks), 1)
+            reopened.figure.clf()
+
+    def test_exact_task_form_edits_times_and_repairs_chain(self) -> None:
+        editor = MapEditor(MapBounds(0, 0, 100, 100))
+        editor.pads.extend((Pad(0, 10, 10), Pad(1, 50, 50), Pad(2, 90, 90)))
+        editor.drone_pad_ids.append(0)
+
+        editor._prepare_new_task_form()
+        editor._set_task_form(
+            {
+                "drone": 0,
+                "origin": 0,
+                "destination": 1,
+                "generation": 12.5,
+                "deadline": 88.0,
+                "payload": 3.5,
+                "priority": 4,
+            }
+        )
+        editor._apply_task_form()
+        self.assertEqual(editor.tasks[0].generation_time, 12.5)
+        self.assertEqual(editor.tasks[0].deadline, 88.0)
+
+        editor._prepare_new_task_form()
+        editor._set_task_form(
+            {
+                "drone": 0,
+                "origin": 2,
+                "destination": 0,
+                "generation": 100.0,
+                "deadline": 180.0,
+                "payload": 1.0,
+                "priority": 2,
+            }
+        )
+        editor._apply_task_form()
+        self.assertEqual(editor.tasks[0].dest_pad, 2)
+        self.assertEqual(editor.tasks[1].origin_pad, 2)
+        editor.build_scenario()
+        editor.figure.clf()
+
+    def test_task_form_handles_resize_event(self) -> None:
+        editor = MapEditor(MapBounds(0, 0, 100, 100))
+        ResizeEvent("resize_event", editor.figure.canvas)._process()
+        editor.figure.clf()
 
 
 if __name__ == "__main__":

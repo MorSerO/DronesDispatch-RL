@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import unittest
+from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
 
+from dronesim.maps import ManualMapBuilder, MapBounds
+from dronesim.sim import FleetScenario, TransportTask, save_scenario
 from dronesim.training.buffer import RolloutBuffer
 from dronesim.training.config import (
     CurriculumStage,
@@ -14,9 +17,11 @@ from dronesim.training.config import (
     TrainingConfig,
     load_training_config,
 )
+from dronesim.training.curriculum import build_curriculum_env
 from dronesim.training.evaluate import evaluate_checkpoint
 from dronesim.training.model import CloudBrainActorCritic
 from dronesim.training.ppo import PPOOptimizer
+from dronesim.training.trainer import PPOTrainer
 
 
 def tiny_model_config() -> ModelConfig:
@@ -40,7 +45,7 @@ class TransformerModelTests(unittest.TestCase):
         model = CloudBrainActorCritic(tiny_model_config()).eval()
         observation = {
             "map_feat": torch.randn(2, 4, 64, 64),
-            "drones": torch.randn(2, 3, 20),
+            "drones": torch.randn(2, 3, 22),
             "drone_mask": torch.tensor([[True, True, False], [True, True, True]]),
         }
         mean, value = model(observation)
@@ -69,13 +74,13 @@ class PPOTests(unittest.TestCase):
             3,
             1,
             1,
-            20,
+            22,
             torch.zeros(1, 4, 64, 64),
             torch.ones(1, 1, dtype=torch.bool),
         )
         for reward, done, value in ((1.0, False, 0.5), (1.0, True, 0.5), (2.0, False, 0.5)):
             buffer.add(
-                torch.zeros(1, 1, 20),
+                torch.zeros(1, 1, 22),
                 torch.zeros(1, 1, 3),
                 torch.zeros(1, 1),
                 torch.tensor([reward]),
@@ -99,11 +104,11 @@ class PPOTests(unittest.TestCase):
         optimizer = PPOOptimizer(model, ppo_config, torch.device("cpu"))
         maps = torch.randn(2, 4, 64, 64)
         mask = torch.tensor([[True, True], [True, False]])
-        buffer = RolloutBuffer(4, 2, 2, 20, maps, mask)
+        buffer = RolloutBuffer(4, 2, 2, 22, maps, mask)
         for _step in range(4):
             observation = {
                 "map_feat": maps,
-                "drones": torch.randn(2, 2, 20),
+                "drones": torch.randn(2, 2, 22),
                 "drone_mask": mask,
             }
             with torch.no_grad():
@@ -124,9 +129,64 @@ class PPOTests(unittest.TestCase):
     def test_default_training_config_has_gradual_curriculum(self) -> None:
         config = load_training_config("configs/train_20m.yaml")
         self.assertEqual(config.ppo.total_env_steps, 400_000_000)
+        self.assertEqual(config.map_refresh_interval_steps, 2_000_000)
         self.assertGreaterEqual(len(config.curriculum), 10)
         drone_counts = [stage.drones for stage in config.curriculum]
         self.assertEqual(drone_counts, sorted(drone_counts))
+        self.assertTrue(all(stage.promotion_hold_steps > 0 for stage in config.curriculum))
+        self.assertTrue(all(stage.max_env_steps == 0 for stage in config.curriculum))
+
+    def test_curriculum_requires_sustained_quality_and_resets_on_drop(self) -> None:
+        stage = CurriculumStage(
+            name="qualification",
+            map_size=120,
+            drones=1,
+            pads=2,
+            buildings=0,
+            no_fly_zones=0,
+            tasks_per_drone=1,
+            success_threshold=0.9,
+            min_env_steps=0,
+            promotion_hold_steps=4,
+            max_env_steps=0,
+        )
+        final_stage = CurriculumStage(
+            name="final",
+            map_size=120,
+            drones=1,
+            pads=2,
+            buildings=0,
+            no_fly_zones=0,
+            tasks_per_drone=1,
+        )
+        trainer = object.__new__(PPOTrainer)
+        trainer.config = TrainingConfig(num_envs=2, curriculum=(stage, final_stage))
+        trainer.stage_index = 0
+        trainer.stage_steps = 2
+        trainer.promotion_qualification_steps = 0
+        trainer.recent_success = deque((0.95, 0.95), maxlen=200)
+
+        self.assertIsNone(trainer._assess_curriculum(batch_steps=2))
+        self.assertEqual(trainer.promotion_qualification_steps, 2)
+        trainer.recent_success = deque((0.95, 0.50), maxlen=200)
+        self.assertIsNone(trainer._assess_curriculum(batch_steps=2))
+        self.assertEqual(trainer.promotion_qualification_steps, 0)
+        trainer.recent_success = deque((0.95, 0.95), maxlen=200)
+        self.assertIsNone(trainer._assess_curriculum(batch_steps=2))
+        self.assertEqual(trainer._assess_curriculum(batch_steps=2), "sustained_quality")
+
+    def test_curriculum_maps_are_seeded_random_and_reproducible(self) -> None:
+        stage = load_training_config("configs/train_20m.yaml").curriculum[1]
+        first = build_curriculum_env(stage, 1, seed=100, device="cpu")
+        repeated = build_curriculum_env(stage, 1, seed=100, device="cpu")
+        different = build_curriculum_env(stage, 1, seed=101, device="cpu")
+        try:
+            self.assertEqual(first.scenarios[0].map_data, repeated.scenarios[0].map_data)
+            self.assertNotEqual(first.scenarios[0].map_data, different.scenarios[0].map_data)
+        finally:
+            first.close()
+            repeated.close()
+            different.close()
 
     def test_checkpoint_evaluation_uses_held_out_environment(self) -> None:
         model_config = tiny_model_config()
@@ -160,9 +220,33 @@ class PPOTests(unittest.TestCase):
             checkpoint = Path(directory) / "policy.pt"
             torch.save({"model": model.state_dict(), "stage_index": 0}, checkpoint)
             result = evaluate_checkpoint(config, checkpoint, episodes=2, num_envs=2, device="cpu")
+            map_data = (
+                ManualMapBuilder(MapBounds(0, 0, 120, 120))
+                .add_pad(0, 10, 10)
+                .add_pad(1, 110, 110)
+                .build()
+            )
+            scenario_path = save_scenario(
+                FleetScenario(
+                    map_data,
+                    (0,),
+                    (TransportTask(0, 0, 1, deadline=20.0, drone_id=0),),
+                ),
+                Path(directory) / "custom.scenario.json",
+            )
+            custom_result = evaluate_checkpoint(
+                config,
+                checkpoint,
+                episodes=2,
+                num_envs=2,
+                device="cpu",
+                scenario_path=scenario_path,
+                episode_seconds=0.1,
+            )
         self.assertEqual(result.stage, "test")
         self.assertEqual(result.episodes, 2)
         self.assertTrue(torch.isfinite(torch.tensor(result.mean_return)))
+        self.assertTrue(custom_result.stage.startswith("custom:"))
 
 
 if __name__ == "__main__":

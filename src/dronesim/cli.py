@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -13,10 +15,35 @@ import torch
 from dronesim.maps import MapBounds, RandomMapConfig, generate_random_map
 from dronesim.sim import TensorDroneEnv, generate_scenario, load_scenario
 from dronesim.sim.baseline import RuleBasedController
-from dronesim.viewer import MapEditor, MatplotlibViewer, SimulationWindow, load_recording
+
+
+def _configure_gui_backend() -> None:
+    """Use a browser GUI when the local Python installation has no working Tcl/Tk."""
+
+    if os.environ.get("MPLBACKEND"):
+        return
+    try:
+        import tkinter
+    except ImportError:
+        tkinter_usable = False
+    else:
+        try:
+            tkinter.Tcl()
+        except tkinter.TclError:
+            tkinter_usable = False
+        else:
+            tkinter_usable = True
+    if not tkinter_usable:
+        import matplotlib
+
+        matplotlib.use("WebAgg")
+        print("Tcl/Tk is unavailable; opening the DroneSim GUI in your local browser.")
 
 
 def view_main() -> None:
+    _configure_gui_backend()
+    from dronesim.viewer import SimulationWindow
+
     parser = argparse.ArgumentParser(description="Open the DroneSim live 2D viewer")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=42)
@@ -47,16 +74,27 @@ def view_main() -> None:
 
 
 def edit_main() -> None:
+    _configure_gui_backend()
+    from dronesim.viewer import MapEditor
+
     parser = argparse.ArgumentParser(description="Open the DroneSim map editor")
-    parser.add_argument("--output", type=Path, default=Path("artifacts/maps/manual-map.json"))
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--scenario", type=Path, help="load an existing scenario for editing")
     parser.add_argument("--width", type=float, default=1000.0)
     parser.add_argument("--height", type=float, default=1000.0)
     arguments = parser.parse_args()
-    MapEditor(MapBounds(0, 0, arguments.width, arguments.height), arguments.output).run()
+    if arguments.scenario is not None:
+        MapEditor.from_scenario(arguments.scenario, arguments.output).run()
+    else:
+        output = arguments.output or Path("artifacts/maps/manual-map.json")
+        MapEditor(MapBounds(0, 0, arguments.width, arguments.height), output).run()
 
 
 def replay_main() -> None:
+    _configure_gui_backend()
     import matplotlib.pyplot as plt
+
+    from dronesim.viewer import MatplotlibViewer, load_recording
 
     parser = argparse.ArgumentParser(description="Replay a DroneSim recording")
     parser.add_argument("recording", type=Path)
@@ -139,6 +177,14 @@ def train_main() -> None:
     if arguments.total_steps is not None:
         config = replace(config, ppo=replace(config.ppo, total_env_steps=arguments.total_steps))
     trainer = PPOTrainer(config)
+
+    def request_stop(_signum: int, _frame: object) -> None:
+        print("stop requested; finishing current PPO update and saving checkpoint")
+        trainer.request_stop()
+
+    signal.signal(signal.SIGINT, request_stop)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, request_stop)
     if arguments.resume is not None:
         trainer.load_checkpoint(arguments.resume)
     trainer.train(max_updates=arguments.max_updates)
@@ -189,6 +235,8 @@ def evaluate_main() -> None:
     parser.add_argument("--config", type=Path, default=Path("configs/train_20m.yaml"))
     parser.add_argument("--device")
     parser.add_argument("--stage", type=int)
+    parser.add_argument("--scenario", type=Path, help="evaluate an editor-created scenario")
+    parser.add_argument("--episode-seconds", type=float)
     parser.add_argument("--episodes", type=int, default=128)
     parser.add_argument("--num-envs", type=int, default=16)
     parser.add_argument("--seed", type=int, default=1_000_042)
@@ -201,5 +249,29 @@ def evaluate_main() -> None:
         num_envs=arguments.num_envs,
         device=arguments.device,
         seed=arguments.seed,
+        scenario_path=arguments.scenario,
+        episode_seconds=arguments.episode_seconds,
     )
     print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
+
+
+def policy_view_main() -> None:
+    _configure_gui_backend()
+    from dronesim.training.config import load_training_config
+    from dronesim.training.inference import CheckpointController
+    from dronesim.viewer import SimulationWindow
+
+    parser = argparse.ArgumentParser(description="View a trained policy on a custom scenario")
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("scenario", type=Path)
+    parser.add_argument("--config", type=Path, default=Path("configs/train_20m.yaml"))
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--record", type=Path)
+    arguments = parser.parse_args()
+    config = load_training_config(arguments.config)
+    device = arguments.device
+    if device == "auto":
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    env = TensorDroneEnv([load_scenario(arguments.scenario)], device=device)
+    controller = CheckpointController(config, arguments.checkpoint, env.device)
+    SimulationWindow(env, controller=controller, record_path=arguments.record).run()

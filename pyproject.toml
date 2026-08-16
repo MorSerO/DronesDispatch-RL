@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dronesim"
-version = "0.4.0"
+version = "0.6.0"
 description = "Tensor-ready urban drone fleet simulation"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,6 +14,7 @@ dependencies = [
     "pyyaml>=6.0",
     "tensorboard>=2.16",
     "torch>=2.2",
+    "tornado>=6.5",
 ]
 
 [project.optional-dependencies]
@@ -27,6 +28,7 @@ dronesim-replay = "dronesim.cli:replay_main"
 dronesim-train = "dronesim.cli:train_main"
 dronesim-benchmark-training = "dronesim.cli:benchmark_training_main"
 dronesim-evaluate = "dronesim.cli:evaluate_main"
+dronesim-policy-view = "dronesim.cli:policy_view_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

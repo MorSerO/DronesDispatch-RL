@@ -16,17 +16,19 @@
 - 可选的 64×64 粗粒度可达性检查，100m 及以上建筑视作不可飞越。
 - 批量张量：变长建筑/起降点/禁飞区经 padding + mask 变为 `[B,...]`，可直接驻留 CUDA。
 - 向量化 4 通道地图观测：建筑占据、高度、起降点热力图、禁飞区掩码。
-- RL 协议：观测 `[B,4,64,64] + [B,N,20]`，动作 `[B,N,3]`，并支持可变机队 mask。
+- RL 协议：观测 `[B,4,64,64] + [B,N,22]`，动作 `[B,N,3]`，并支持可变机队 mask。
 - L0 质点运动学 + L1 航向、水平/垂直加速度限幅；云脑连续控制等待、起飞、飞行和降落。
 - 建筑、机间、地面、边界、高度和禁飞区检测，以及安全间隔事件。
 - 随机/固定频率任务流、手动任务、任务链、生成/截止时间、递增逾期惩罚和 KPI。
 - 规则式控制器：直飞、分层升降、建筑/禁飞区前视和局部机间避让。
 - 2D 实时 Viewer：高度颜色、航向、轨迹、任务连线、KPI 和单机点选。
 - 2D 地图/任务编辑器、JSON 轨迹录制和回放。
+- 完整场景编辑器：地图、无人机初始起降点、任务链、生成/截止时间、载荷和优先级。
 - Headless 批量运行；运动学、碰撞、任务和观测均保持在同一 PyTorch device。
-- 20,546,503 参数的地图 CNN + 机队 Transformer actor-critic。
+- 20,547,527 参数的地图 CNN + 机队 Transformer actor-critic。
 - GPU PPO：GAE、裁剪策略/价值损失、KL 提前停止、梯度裁剪、BF16/FP16 混合精度。
 - 11 级小梯度课程、400M 环境步预算、自动显存档位、断点和训练吞吐基准。
+- 可复现 GPU Docker 镜像与 Compose 训练、监控和云端断点持久化配置。
 
 ## 环境安装
 
@@ -41,6 +43,71 @@ python -m venv .venv
 ```
 
 上面的第一条安装 CUDA 12.8 构建；纯 CPU 环境可省略它，让项目依赖解析器安装默认构建。
+
+### 移动或重命名项目后的启动入口修复
+
+Windows 虚拟环境中的 `dronesim-*.exe` 会记录安装时 Python 和项目目录的绝对路径。如果项目
+文件夹或 `.venv` 被移动、复制或重命名，运行训练等命令时可能出现 `Fatal error in launcher`
+并显示旧目录。进入项目的新目录后执行：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --force-reinstall --no-deps --no-build-isolation -e .
+```
+
+该命令只重新生成 `dronesim-train.exe`、`dronesim-edit.exe` 等启动入口，并更新 editable
+安装路径；不会重新安装 PyTorch、CUDA 或其他依赖。修复后可先验证：
+
+```powershell
+.\.venv\Scripts\dronesim-train.exe --help
+```
+
+## Docker / 云 GPU 部署
+
+仓库提供的 `Dockerfile` 固定使用 `pytorch/pytorch:2.11.0-cuda12.8-cudnn9-runtime`，并锁定
+NumPy、PyYAML、Matplotlib 和 TensorBoard 版本。这样云服务器不需要安装本项目的 Python、
+PyTorch 或 CUDA Toolkit；但宿主机仍必须有支持 CUDA 12.8 的 NVIDIA 驱动、Docker 和
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)。
+容器不能替代宿主显卡驱动。
+
+把代码通过 Git 或 `scp` 上传到 Linux 云服务器，不要上传本机 `.venv`。在项目目录执行：
+
+```bash
+nvidia-smi
+docker run --rm --gpus all pytorch/pytorch:2.11.0-cuda12.8-cudnn9-runtime \
+  python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name())"
+docker compose build
+docker compose run --rm trainer dronesim-benchmark-training \
+  --device cuda:0 --stage 6 --num-envs 64 --rollout-steps 128 --epochs 4
+docker compose up -d trainer
+docker compose logs -f trainer
+```
+
+`compose.yaml` 把宿主机 `./artifacts` 挂载到容器 `/workspace/artifacts`，checkpoint 和日志不会
+随容器删除。停止和恢复：
+
+```bash
+docker compose stop -t 300 trainer
+docker compose run --rm trainer dronesim-train \
+  --config configs/train_20m.yaml --device cuda:0 \
+  --resume artifacts/training/cloud-brain-20m/checkpoints/final.pt
+```
+
+容器收到 `SIGTERM`/`Ctrl+C` 后会完成当前 PPO update 并写 `final.pt`；Compose 提供 5 分钟
+宽限期，适合云平台关机或抢占前保存。开启远程 TensorBoard：
+
+```bash
+docker compose --profile monitoring up -d tensorboard
+```
+
+随后通过 SSH 端口转发访问，避免直接把监控端口暴露到公网：
+
+```bash
+ssh -L 6006:127.0.0.1:6006 user@server-address
+```
+
+本机浏览器打开 `http://127.0.0.1:6006`。PyTorch 官方镜像标签可在
+[Docker Hub](https://hub.docker.com/r/pytorch/pytorch/tags/)核对；NVIDIA 官方说明 GPU 容器通过
+`--gpus all`/Container Toolkit 将宿主 GPU 和驱动能力注入容器。
 
 ## 打开实时地图窗口
 
@@ -68,8 +135,33 @@ python -m venv .venv
 .\.venv\Scripts\dronesim-edit.exe --output artifacts\maps\manual-map.json
 ```
 
-编辑器控制：`P` 放置起降点、`B` 两次点击绘制建筑、`F` 绘制禁飞多边形并用
-`Enter` 完成、`T` 依次选择两个起降点建立任务、`+/-` 调整建筑高度、`S` 保存。
+若当前 Python 没有完整 Tcl/Tk（本机 Python 3.14 即属于这种情况），入口会自动改用本地
+WebAgg，在默认浏览器中打开同一套编辑界面；无需修改命令，所有数据仍只保存在本机。
+
+编辑器现在保存完整的 `*.scenario.json`，可直接用于模型评测：
+
+右侧常驻 **Exact task editor** 是任务的主要编辑方式：
+
+- `Previous/Next` 逐条选择任务，表单直接显示 Drone、Origin pad、Destination、Generated s、
+  Deadline s、Payload kg 和 Priority。
+- 修改任意字段后点 `Apply`；点 `New` 输入一条新任务；点 `Delete` 删除当前任务。
+- 起点、终点和时间均可直接输入精确数值，不需要再用快捷键逐级调整。
+- 修改一条任务的起点时，编辑器会同步前一任务终点或无人机初始点；修改终点时会同步下一任务
+  起点，使每架无人机的任务链始终连续。
+
+地图部分仍使用快捷键和鼠标：
+
+- `P` 放置起降点；`B` 两次点击绘制建筑；`F` 绘制禁飞多边形并用 `Enter` 完成。
+- `D` 后点击起降点放置无人机；`[` / `]` 选择正在编辑任务的无人机。
+- `T` 后依次点击任务起点和终点。编辑器要求同一无人机的任务首尾相接，避免生成无效任务链。
+- `A/Z` 调最大并发任务数；原有方向键、`PageUp/PageDown` 和 `Home/End` 仍可用于粗调新任务默认值。
+- `+/-` 调建筑高度；`Backspace` 撤销当前模式最后一个元素；`S` 保存。
+
+继续编辑已经保存的场景：
+
+```powershell
+.\.venv\Scripts\dronesim-edit.exe --scenario artifacts\maps\manual-map.scenario.json --output artifacts\maps\edited-map.json
+```
 
 ## Headless / GPU 批量运行
 
@@ -115,6 +207,54 @@ python -m venv .venv
 碰撞率和迟到时间。快速冒烟测试可追加 `--total-steps 32768 --max-updates 2`；这只验证程序，
 不能产生可用策略。
 
+### 训练终端输出说明
+
+训练启动时会先输出一次运行配置，例如：
+
+```text
+model_parameters=20,547,527 device=cuda:0 num_envs=64 rollout=256 batch_steps=16384 minibatch=256 amp=True amp_dtype=bfloat16
+```
+
+| 字段 | 意义 |
+|---|---|
+| `model_parameters` | 模型可训练参数总量 |
+| `device` | 模型、环境和 rollout 张量所在设备 |
+| `num_envs` | 同时并行的独立环境数量 |
+| `rollout` | 每个环境在一次 PPO 更新前采集的步数 |
+| `batch_steps` | 每次更新新增的环境步，等于 `num_envs × rollout` |
+| `minibatch` | PPO 反向传播使用的小批量大小；可根据显存自动下调 |
+| `amp` | 是否启用 CUDA 混合精度 |
+| `amp_dtype` | 混合精度类型；当前默认 `bfloat16` |
+
+之后每次 PPO 更新输出一行实时状态：
+
+```text
+steps=1,638,400/400,000,000 update=100 stage=C0_wait_liftoff stage_steps=1,638,400 sps=900 loss_pi=-0.012 loss_v=0.431 entropy=4.201 kl=0.0062 clip=0.083 grad=0.492 lr=1.19e-04 success=0.812 collision=0.031 lateness=4.7s qual=0/1,000,000
+```
+
+| 字段 | 意义与判断方法 |
+|---|---|
+| `steps` | 已训练环境步/全局总步数预算；是所有并行环境的累计值 |
+| `update` | 已完成的 PPO 更新次数 |
+| `stage` | 当前课程名称 |
+| `stage_steps` | 进入当前课程后累计的环境步，不是该课程的固定预算 |
+| `sps` | rollout 采样加 PPO 更新的综合环境步/秒；越高表示训练吞吐越高 |
+| `loss_pi` | PPO 策略损失；正负号本身不代表策略好坏，需结合成功率和 KL 判断 |
+| `loss_v` | critic 对回报预测的价值损失；突然持续增大通常表示回报尺度或训练不稳定 |
+| `entropy` | 动作分布熵；较高表示探索更多，过早接近零可能表示策略过早确定化 |
+| `kl` | 更新前后策略的近似 KL；超过 `target_kl=0.025` 时会提前结束本轮 PPO epoch |
+| `clip` | 被 PPO clip 限制的样本比例；长期过高通常说明单次策略更新过大 |
+| `grad` | 梯度裁剪前的总范数；训练实际使用 `max_grad_norm=0.5` 限幅 |
+| `lr` | 当前学习率；默认从 `1.2e-4` 线性衰减到 `1.2e-5` |
+| `success` | 最近最多 200 个已结束 episode 的平均任务完成率，也是课程晋级指标 |
+| `collision` | 最近最多 200 个 episode 中发生过碰撞的比例 |
+| `lateness` | 最近最多 200 个 episode 的平均累计迟到秒数 |
+| `qual` | 晋级指标连续达标的环境步/本级要求保持的环境步；跌破阈值立即回到 0 |
+
+其他事件输出：`checkpoint_saved` 表示已写入断点；`refreshed_maps` 表示按当前课程重新随机生成
+整批地图；`advanced_to_stage` 会同时给出原课程、晋级原因、成功率、阈值和连续达标步数。
+终端只显示最常用字段，完整数值仍保存在 `metrics.jsonl` 和 TensorBoard 中。
+
 训练后用一组独立 seed 做确定性验收（不从策略分布采样）：
 
 ```powershell
@@ -123,6 +263,15 @@ python -m venv .venv
 
 评估输出平均 return、任务成功率、发生过碰撞的 episode 比例和平均迟到秒数；省略 `--stage`
 时使用断点保存的课程级别。
+
+在编辑器场景上进行数值评测和可视化评测：
+
+```powershell
+.\.venv\Scripts\dronesim-evaluate.exe artifacts\training\cloud-brain-20m\checkpoints\final.pt --scenario artifacts\maps\manual-map.scenario.json --episodes 1 --num-envs 1 --device cuda:0
+.\.venv\Scripts\dronesim-policy-view.exe artifacts\training\cloud-brain-20m\checkpoints\final.pt artifacts\maps\manual-map.scenario.json --device cuda:0
+```
+
+第二条命令会打开训练策略控制下的地图窗口，可暂停、单步、倍速、点选无人机并录制轨迹。
 
 ### 地图网格与输入结构
 
@@ -137,10 +286,37 @@ python -m venv .venv
 | 2 | 起降点 | 以起降点为中心、σ=1.5 格的高斯热图 |
 | 3 | 禁飞区 | 多边形内部 1，否则 0 |
 
-动态机队输入为 `[B, N, 20]`，20 维依次是：归一化 `xyz` 位置 3、归一化 `xyz` 速度 3、
-`cos(yaw), sin(yaw)` 2、水平速度 1、四类语义 phase one-hot 4、剩余能量 1、相对任务目标
-`xyz` 3、归一化目标水平距离 1、任务剩余期限 1、距高度上限的余量 1。`drone_mask [B,N]`
-屏蔽 padding，因此同一个模型可处理 1–64 架无人机。
+动态机队输入为 `[B, N, 22]`。以下是每一维的固定顺序；任务尚未生成时，任务相关的
+14–20 维全部置零，不会向模型提前泄露未来任务。
+
+| 索引 | 观测量 | 归一化/范围 |
+|---:|---|---|
+| 0 | 位置 x | `(x-x_min)/map_width`，通常 `[0,1]` |
+| 1 | 位置 y | `(y-y_min)/map_height`，通常 `[0,1]` |
+| 2 | 高度 z | `z/100m` |
+| 3 | 速度 vx | `vx/20m/s` |
+| 4 | 速度 vy | `vy/20m/s` |
+| 5 | 垂直速度 vz | `vz/5m/s` |
+| 6 | 航向 cos | `cos(yaw)`，`[-1,1]` |
+| 7 | 航向 sin | `sin(yaw)`，`[-1,1]` |
+| 8 | 水平速度幅值 | `sqrt(vx²+vy²)/20m/s` |
+| 9 | ground phase | one-hot |
+| 10 | takeoff phase | one-hot |
+| 11 | cruise phase | one-hot |
+| 12 | landing phase | one-hot |
+| 13 | 剩余能量 | `energy/100` |
+| 14 | 目标相对 dx | `dx/map_width` |
+| 15 | 目标相对 dy | `dy/map_height` |
+| 16 | 目标相对 dz | `dz/100m` |
+| 17 | 目标水平距离 | `distance/map_diagonal` |
+| 18 | 当前任务载荷 | `payload/5kg`，裁剪至 `[0,2]` |
+| 19 | 当前任务优先级 | `priority/9`，裁剪至 `[0,1]` |
+| 20 | 有符号截止余量 | `(deadline-current_time)/episode_duration`，`[-1,1]`；负数表示逾期 |
+| 21 | 高度上限余量 | `(100m-z)/100m` |
+
+此外，`map_feat [B,4,64,64]` 提供上表之前的全局地图，`drone_mask [B,N]` 标记真实无人机与
+padding。模型因此能同时观察地图、全部机队状态、任务目标、载荷、优先级和截止状态，并处理
+1–64 架的可变机队。
 
 ### 网络结构与参数量
 
@@ -151,13 +327,13 @@ Transformer 没有加入无人机编号位置编码，因此交换无人机排�
 | 模块 | 结构 | 参数量 |
 |---|---|---:|
 | 地图编码器 | Conv `4→64→128→256→256`，GELU，全局池化，Linear `256→512` | 1,093,056 |
-| 无人机编码器 | 共享 MLP `20→512→512` | 273,408 |
+| 无人机编码器 | 共享 MLP `22→512→512` | 274,432 |
 | 类型嵌入 | 地图/无人机各一个 512 维 token type | 1,024 |
 | 机队 Transformer | 6 层，`d_model=512`，8 heads，FFN=2048，Pre-LN，GELU | 18,914,304 |
 | 输出归一化 | LayerNorm 512 | 1,024 |
 | 策略头 | 每机共享 `512→256→3` | 132,099 |
 | 价值头 | 地图 token `512→256→1` | 131,585 |
-| **合计** | 含 3 个可学习 `log_std` | **20,546,503** |
+| **合计** | 含 3 个可学习 `log_std` | **20,547,527** |
 
 策略先输出三维高斯分布的未约束动作，再经 `tanh` 映射为目标航向 `[-π,π]`、目标水平速度
 `[0,20] m/s`、目标垂直速度 `[-5,5] m/s`。这些是连续目标而非瞬时状态；环境继续施加
@@ -175,15 +351,19 @@ PPO 对每架有效无人机计算裁剪概率比，再用同一个集中式 GAE
 环境在每个决策步对一个并行场景给出一个集中式奖励：
 
 ```text
-r_raw = 0.1 * Σ(本步到目标距离减少量)
-      + 100 * 本步完成任务数
+w_priority = 1 + 0.25 * max(priority - 1, 0)
+
+r_raw = 0.1 * Σ(w_priority * 本步到目标距离减少量)
+      + 100 * Σ(w_priority * 本步完成任务)
+      + 0.05 * Σ(首次进入的新探索网格)
       - 1000 * I(发生碰撞)
       - 300 * I(高度违规)
       - 300 * I(越界)
       - 0.01 * dt
       - 0.02 * Σ(本步能耗)
-      - 0.05 * Σ(当前任务逾期秒数) * dt
-      - 1.0 * Σ(本步送达任务的最终迟到秒数)
+      - 0.05 * Σ(w_priority * 当前任务逾期秒数) * dt
+      - 1.0 * Σ(w_priority * 本步送达任务的最终迟到秒数)
+      - 0.02 * Σ(max(连续静止秒数 - 2, 0)) * dt
 r_train = 0.01 * r_raw
 ```
 
@@ -193,30 +373,57 @@ r_train = 0.01 * r_raw
 任务出现后的调度、起飞时机和多机协调。奖励系数在 `configs/default.yaml`，训练尺度在
 `configs/train_20m.yaml`，两者分开便于调 reward 而不破坏环境 KPI。
 
+探索网格是每架无人机独立的 16×16 粗网格，同一格每回合只奖励一次，因此来回抖动不能刷分。
+任务生成后，如果连续 2 秒既没有获得至少 0.02m 的目标进度、没有进入新网格、也没有产生
+至少 0.02m 的有效垂直位移，就会产生随停滞时间线性增大的惩罚；恢复有效活动后计时清零。
+任务尚未生成时允许云脑在地面等待，不施加停滞惩罚。这保证长期“等死”的累计收益低于安全
+探索，同时同一格内来回抖动也不能逃避惩罚，进度、能耗和碰撞项则约束无目的高速乱飞。
+
+优先级 1 的权重为 1.0，优先级 2 为 1.25，优先级 3 为 1.5；高优先级任务更值得尽快推进和
+完成，同时高优先级任务逾期也会受到更大的惩罚。该权重通过 `priority_weight` 配置。
+
+载荷不仅是观测量，也进入动力学。设 `load_ratio=payload/5kg`，则水平/垂直速度上限和加速度
+上限乘 `max(0.35, 1/(1+load_ratio))`，能耗乘 `(1+load_ratio)`。因此默认 5kg 载荷的速度和
+加速度能力约为无载荷的 50%，相同轨迹的基础能耗权重约为 2 倍；模型可以根据第 18 维观测
+提前调整起飞、制动和截止时间策略。
+
 ### 课程设置
 
-课程故意拆成 11 个小台阶。每一级至少训练 `min steps`；随后最近 200 个已结束 episode
-（至少收集 `min(50, num_envs)` 个）成功率达到阈值就晋级。若迟迟不达标则在 `max steps`
-强制晋级，防止单个课程耗尽全部预算。全局预算 400M steps，高于原项目文档的基础建议；达到
-总预算就停止，因此各级 max steps 之和可以大于 400M。
+课程故意拆成 11 个小台阶，并在**每次 PPO 更新后实时考核**；默认 64 env × 256 rollout，
+即约每 16,384 环境步检查一次。先经过 `min_env_steps` 热身，再至少收集
+`min(50, num_envs)` 个已结束 episode。最近最多 200 个 episode 的平均任务完成率达到阈值时，
+开始累计 `promotion_hold_steps`；只要任何一次检查跌破阈值，连续计数立即清零。只有连续达标
+步数满足要求才晋级并换成下一级随机地图，因此偶然一次高成功率不会误触发晋级。
 
-| 级别 | 地图/无人机 | 建筑/禁飞区 | 任务流 | deadline/段 | 成功阈值 | min–max steps |
-|---|---|---|---|---:|---:|---:|
-| C0 | 120m / 1 | 0 / 0 | 1 个；等待与自由起飞 | 120s | 97% | 5–15M |
-| C1 | 180m / 1 | 3 / 0 | 2 个；开阔单机 | 180s | 96% | 8–20M |
-| C2 | 250m / 2 | 8 / 0 | 每机 2 个 | 220s | 94% | 10–25M |
-| C3 | 350m / 4 | 15 / 0 | 每机 2 个 | 260s | 92% | 15–30M |
-| C4 | 450m / 6 | 25 / 1 | 每机 2 个 | 320s | 90% | 18–35M |
-| C5 | 600m / 10 | 35 / 1 | fixed，0.20 task/s | 380s | 88% | 22–40M |
-| C6 | 750m / 16 | 50 / 2 | fixed，0.15 task/s | 440s | 86% | 26–45M |
-| C7 | 900m / 24 | 65 / 3 | Poisson，0.12 task/s | 500s | 84% | 30–50M |
-| C8 | 1000m / 32 | 80 / 4 | Poisson，0.10 task/s | 560s | 82% | 35–60M |
-| C9 | 1100m / 48 | 90 / 5 | Poisson，0.08 task/s | 620s | 80% | 40–70M |
-| C10 | 1200m / 64 | 100 / 6 | Poisson，0.07 task/s | 700s | 78% | 50–90M |
+默认配置的 `max_env_steps` 全部为 0，表示**不按固定课程预算强制晋级**。某一级学不会时会继续
+留在该级，直到达到质量门槛或耗尽全局 400M steps。若实验需要防卡死，可为某一级设置正数
+`max_env_steps`，它才会成为可选安全上限；该上限不是默认晋级路径。连续达标计数会写入 checkpoint，
+断点恢复后不会丢失。
 
-每个环境使用不同确定性 seed，换级会重新生成一批地图。后五级还逐步增加 active task 上限、
-episode 时长和每机任务数。所有课程字段均可直接在 `configs/train_20m.yaml` 修改；若研究重点
-是最终 64 机调度，可复制配置、缩短 C0–C5 的 `min_env_steps`，不要修改已有断点对应的模型维度。
+| 级别 | 地图/无人机 | 建筑/禁飞区 | 任务流 | deadline/段 | 成功阈值 | 热身 steps | 连续达标 steps |
+|---|---|---|---|---:|---:|---:|---:|
+| C0 | 120m / 1 | 0 / 0 | 1 个；等待与自由起飞 | 120s | 97% | 5M | 1M |
+| C1 | 180m / 1 | 3 / 0 | 2 个；开阔单机 | 180s | 96% | 8M | 1M |
+| C2 | 250m / 2 | 8 / 0 | 每机 2 个 | 220s | 94% | 10M | 1.5M |
+| C3 | 350m / 4 | 15 / 0 | 每机 2 个 | 260s | 92% | 15M | 1.5M |
+| C4 | 450m / 6 | 25 / 1 | 每机 2 个 | 320s | 90% | 18M | 2M |
+| C5 | 600m / 10 | 35 / 1 | fixed，0.20 task/s | 380s | 88% | 22M | 2M |
+| C6 | 750m / 16 | 50 / 2 | fixed，0.15 task/s | 440s | 86% | 26M | 2.5M |
+| C7 | 900m / 24 | 65 / 3 | Poisson，0.12 task/s | 500s | 84% | 30M | 3M |
+| C8 | 1000m / 32 | 80 / 4 | Poisson，0.10 task/s | 560s | 82% | 35M | 3M |
+| C9 | 1100m / 48 | 90 / 5 | Poisson，0.08 task/s | 620s | 80% | 40M | 4M |
+| C10 | 1200m / 64 | 100 / 6 | Poisson，0.07 task/s | 700s | 78% | 50M | 最终级，不再晋级 |
+
+训练地图会严格按照当前课程条件随机生成，而不是固定使用一张地图。每批 64 个并行环境使用
+不同 seed，随机生成该级规定的地图尺寸、建筑/禁飞区/起降点数量、建筑尺寸与高度、禁飞区尺寸、
+任务目的地、载荷、优先级和任务生成时间；同一个总 seed 又可完整复现。
+
+默认每训练 2M 环境步就替换整批地图，seed 批次偏移 10,000,000；课程晋级时也会立即按新级别
+生成新地图。因此一个长课程不会在最初 64 张地图上反复训练。间隔由
+`map_refresh_interval_steps` 配置。后五级还逐步增加 active task 上限、episode 时长和每机任务数。
+所有课程字段均可直接在 `configs/train_20m.yaml` 修改；若研究重点是最终 64 机调度，可复制配置、
+缩短 C0–C5 的 `min_env_steps` 或 `promotion_hold_steps`。由于观测现已从 20 维升级为 22 维，
+不要加载旧 20 维模型断点。
 
 ### 显存档位与训练时间估算
 
