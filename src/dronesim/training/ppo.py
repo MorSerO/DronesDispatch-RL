@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from dronesim.training.buffer import RolloutBuffer
+from dronesim.training.buffer import RolloutBuffer, TeacherBuffer
 from dronesim.training.config import PPOConfig
 from dronesim.training.model import CloudBrainActorCritic
 
@@ -39,6 +39,52 @@ class PPOOptimizer:
         self.amp_dtype = torch.bfloat16 if config.amp_dtype == "bfloat16" else torch.float16
         scaler_enabled = self.amp_enabled and self.amp_dtype == torch.float16
         self.scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
+
+    def imitate(
+        self, buffer: TeacherBuffer, minibatch_size: int, epochs: int = 1
+    ) -> float:
+        """Fit the actor to safe teacher actions; no PPO ratios or critic targets."""
+
+        if buffer.position == 0:
+            raise ValueError("teacher buffer is empty")
+        total_loss = 0.0
+        updates = 0
+        for _epoch in range(epochs):
+            for observation, teacher_action in buffer.minibatches(minibatch_size):
+                mask = observation["drone_mask"].float()
+                active_count = mask.sum().clamp_min(1.0)
+                with torch.autocast(
+                    device_type=self.device.type,
+                    dtype=self.amp_dtype,
+                    enabled=self.amp_enabled,
+                ):
+                    mean, _value = self.model(observation)
+                    predicted = self.model.decode_actions(
+                        mean, observation["drone_mask"]
+                    ).float()
+                    target = teacher_action.float()
+                    heading_error = 1.0 - torch.cos(predicted[..., 0] - target[..., 0])
+                    speed_error = (
+                        (predicted[..., 1] - target[..., 1])
+                        / self.model.config.horizontal_speed_max
+                    ).square()
+                    vertical_error = (
+                        (predicted[..., 2] - target[..., 2])
+                        / self.model.config.vertical_speed_max
+                    ).square()
+                    loss = (
+                        ((heading_error + speed_error + vertical_error) * mask).sum()
+                        / active_count
+                    )
+                self.optimizer.zero_grad(set_to_none=True)
+                self.scaler.scale(loss).backward()
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                total_loss += float(loss.detach())
+                updates += 1
+        return total_loss / updates
 
     def update(self, buffer: RolloutBuffer, minibatch_size: int) -> PPOUpdateMetrics:
         config = self.config

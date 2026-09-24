@@ -56,6 +56,8 @@ curriculum:
     min_env_steps: 5000000
     promotion_hold_steps: 1000000
     max_env_steps: 0
+    teacher_env_steps: 1000000
+    teacher_update_epochs: 1
 
   - name: C1_single_open
     map_size: 180

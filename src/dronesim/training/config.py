@@ -103,6 +103,8 @@ class CurriculumStage:
     min_env_steps: int = 5_000_000
     promotion_hold_steps: int = 2_000_000
     max_env_steps: int = 0
+    teacher_env_steps: int = 0
+    teacher_update_epochs: int = 1
 
     def __post_init__(self) -> None:
         if (
@@ -124,6 +126,8 @@ class CurriculumStage:
             or self.min_env_steps < 0
             or self.promotion_hold_steps <= 0
             or self.max_env_steps < 0
+            or self.teacher_env_steps < 0
+            or self.teacher_update_epochs <= 0
         ):
             raise ValueError("invalid obstacle counts or curriculum step settings")
         if self.max_env_steps and self.max_env_steps <= self.min_env_steps:

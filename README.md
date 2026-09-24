@@ -28,6 +28,7 @@
 - 20,547,527 参数的地图 CNN + 机队 Transformer actor-critic。
 - GPU PPO：GAE、裁剪策略/价值损失、KL 提前停止、梯度裁剪、BF16/FP16 混合精度。
 - 11 级小梯度课程、400M 环境步预算、自动显存档位、断点和训练吞吐基准。
+- C0 先由规则老师示范点对点起飞、巡航、降落，再撤去老师，使用独立的 PPO 采样考核策略。
 - 可复现 GPU Docker 镜像与 Compose 训练、监控和云端断点持久化配置。
 
 ## 环境安装
@@ -43,6 +44,104 @@ python -m venv .venv
 ```
 
 上面的第一条安装 CUDA 12.8 构建；纯 CPU 环境可省略它，让项目依赖解析器安装默认构建。
+
+### Linux 云服务器：使用 Conda 从零构建环境
+
+以下命令在常见的 Linux x86_64 云服务器上执行。先用 `nvidia-smi` 确认服务器能看到 NVIDIA
+显卡，并确认驱动支持 CUDA 12.8；Conda 环境中不必另装 CUDA Toolkit。请先通过 Git 或
+`scp` 把整个项目上传到服务器，保留 `pyproject.toml`、`src/`、`configs/` 和
+`requirements-runtime.txt`，不要复制 Windows 的 `.venv`。
+
+如果服务器尚未安装 Conda，先安装 Miniconda；已有 Conda 时跳过这组命令：
+
+```bash
+curl -O https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
+bash Miniconda3-latest-Linux-x86_64.sh
+source ~/miniconda3/etc/profile.d/conda.sh
+```
+
+安装器询问是否初始化 shell 时选择 `yes`。如果选择了非默认安装目录，请把上面 `source`
+命令中的路径改为实际位置。重新登录 SSH 后，进入项目根目录并安装：
+
+```bash
+nvidia-smi
+conda create -n dronesim python=3.12 pip -y
+conda activate dronesim
+cd ~/DronesDispatch-RL  # 换成你上传项目的真实路径
+python -m pip install --upgrade pip setuptools wheel
+python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements-runtime.txt
+python -m pip install --no-deps --no-build-isolation -e .
+```
+
+最后一条会把本项目的 `dronesim` 包及 `dronesim-train` 等命令入口安装到当前 Conda 环境。
+`python -m pip` 始终使用当前 `python` 对应环境的 pip；`--no-deps` 避免再次解析或覆盖
+已经安装好的 CUDA 版 PyTorch。验证安装结果：
+
+```bash
+which python
+python -c "import torch, dronesim; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), dronesim.__file__); print(torch.cuda.get_device_name(0))"
+command -v dronesim-train
+dronesim-train --help
+```
+
+上面应显示 `torch.cuda.is_available()` 为 `True`，并显示 `.../envs/dronesim/` 中的
+Python 和训练入口。若出现 `ModuleNotFoundError: No module named 'dronesim'` 或
+`dronesim-train: command not found`，请确认当前目录有 `pyproject.toml`、环境已激活，再执行：
+
+```bash
+python -m pip install --force-reinstall --no-deps --no-build-isolation -e .
+hash -r
+```
+
+先分别检查教师示范和 PPO 更新，再正式启动。以下命令从零开始，不带 `--resume`：
+
+```bash
+dronesim-benchmark-training --device cuda:0 --stage 0 --num-envs 16 --rollout-steps 32 --epochs 1
+dronesim-benchmark-training --device cuda:0 --stage 1 --num-envs 8 --rollout-steps 32 --epochs 1
+mkdir -p logs
+nohup env PYTHONUNBUFFERED=1 "$CONDA_PREFIX/bin/dronesim-train" \
+  --config configs/train_20m.yaml --device cuda:0 \
+  > logs/train.log 2>&1 </dev/null &
+TRAIN_PROCESS_ID=$!
+echo "$TRAIN_PROCESS_ID"
+tail -f logs/train.log
+```
+
+`Ctrl+C` 只退出 `tail` 的日志查看，不会停止后台训练。若同一个 `run_dir` 里有旧
+`metrics.jsonl` 或 checkpoint，开始全新实验前先选一个新的 `run_dir`，避免日志混合。
+查看 GPU 与训练进度：
+
+```bash
+nvidia-smi
+pgrep -af dronesim-train
+tail -n 1 artifacts/training/cloud-brain-20m/metrics.jsonl
+```
+
+安全停止时，如果仍在启动训练的同一个终端，可直接使用保存的进程号；重新登录后先用
+`pgrep -af dronesim-train` 查到实际 PID。训练器会完成当前更新并写入
+`checkpoints/final.pt`；不要直接用 `kill -9`：
+
+```bash
+kill -TERM "$TRAIN_PROCESS_ID"  # 若已重新登录，把变量换成查到的数字 PID
+tail -f logs/train.log
+```
+
+断点恢复命令如下；恢复时继续使用相同的配置和 `run_dir`：
+
+```bash
+nohup env PYTHONUNBUFFERED=1 "$CONDA_PREFIX/bin/dronesim-train" \
+  --config configs/train_20m.yaml --device cuda:0 \
+  --resume artifacts/training/cloud-brain-20m/checkpoints/final.pt \
+  > logs/train-resume.log 2>&1 </dev/null &
+```
+
+如果 `nvidia-smi` 显示 `No running processes found`，可结合上面的 CUDA 检查、GPU
+显存与功耗、日志中的 `device=cuda:0` 和持续增长的 `global_steps` 判断；有些云容器不会
+显示宿主机的进程列表。Miniconda 安装细节见
+[官方文档](https://www.anaconda.com/docs/getting-started/miniconda/install/linux-install)，
+PyTorch CUDA 12.8 wheel 命令见
+[官方版本表](https://pytorch.org/get-started/previous-versions/)。
 
 ### 移动或重命名项目后的启动入口修复
 
@@ -204,8 +303,9 @@ WebAgg，在默认浏览器中打开同一套编辑界面；无需修改命令�
 ```
 
 `metrics.jsonl` 同时记录 throughput、policy/value loss、entropy、KL、梯度范数、成功率、
-碰撞率和迟到时间。快速冒烟测试可追加 `--total-steps 32768 --max-updates 2`；这只验证程序，
-不能产生可用策略。
+碰撞率和迟到时间。C0 示范期还会记录 `phase=teacher` 和 `teacher_loss`；切换后
+`phase=ppo`。快速冒烟测试可追加 `--total-steps 32768 --max-updates 2`；这只验证程序，
+不能产生可用策略，也不会完整跑完默认 C0 教师阶段。
 
 ### 训练终端输出说明
 
@@ -226,10 +326,12 @@ model_parameters=20,547,527 device=cuda:0 num_envs=64 rollout=256 batch_steps=16
 | `amp` | 是否启用 CUDA 混合精度 |
 | `amp_dtype` | 混合精度类型；当前默认 `bfloat16` |
 
-之后每次 PPO 更新输出一行实时状态：
+之后每次参数更新输出一行实时状态。C0 示范期显示
+`phase=teacher`、`teacher_steps`、`imitation_loss`、`teacher_success` 和
+`teacher_collision`；撤去老师后显示 PPO 指标，含 `phase=ppo`：
 
 ```text
-steps=1,638,400/400,000,000 update=100 stage=C0_wait_liftoff stage_steps=1,638,400 sps=900 loss_pi=-0.012 loss_v=0.431 entropy=4.201 kl=0.0062 clip=0.083 grad=0.492 lr=1.19e-04 success=0.812 collision=0.031 lateness=4.7s qual=0/1,000,000
+steps=1,638,400/400,000,000 update=100 stage=C0_wait_liftoff phase=ppo stage_steps=1,638,400 sps=900 loss_pi=-0.012 loss_v=0.431 entropy=4.201 kl=0.0062 clip=0.083 grad=0.492 lr=1.19e-04 success=0.812 collision=0.031 lateness=4.7s qual=0/1,000,000
 ```
 
 | 字段 | 意义与判断方法 |
@@ -389,11 +491,26 @@ r_train = 0.01 * r_raw
 
 ### 课程设置
 
-课程故意拆成 11 个小台阶，并在**每次 PPO 更新后实时考核**；默认 64 env × 256 rollout，
+课程故意拆成 11 个小台阶，并在**每次自主 PPO 更新后实时考核**；默认 64 env × 256 rollout，
 即约每 16,384 环境步检查一次。先经过 `min_env_steps` 热身，再至少收集
 `min(50, num_envs)` 个已结束 episode。最近最多 200 个 episode 的平均任务完成率达到阈值时，
 开始累计 `promotion_hold_steps`；只要任何一次检查跌破阈值，连续计数立即清零。只有连续达标
 步数满足要求才晋级并换成下一级随机地图，因此偶然一次高成功率不会误触发晋级。
+
+C0 新增教师示范阶段：前 `teacher_env_steps=1,000,000` 环境步由现有
+`RuleBasedController` 在随机的两点、单机、无障碍地图上完成起飞、巡航、减速和降落。
+模型仅通过行为克隆拟合老师在各状态给出的三维动作；此时不用老师产生的轨迹计算 PPO
+概率比或价值目标。航向使用周期角度误差，水平/垂直速度使用归一化平方误差。
+`teacher_update_epochs=1` 控制每批示范学习次数。默认 64 环境 × 256 rollout，
+因此示范期在首次达到或超过 1M 环境步的更新后结束，实际约为 1,015,808 步。
+
+切换时保存 `checkpoints/teacher-final.pt`，输出 `teacher_removed`，重置当前回合和近期
+统计。随后老师完全退出，动作均由模型产生，开始标准 PPO；C0 的 5M 热身步从自主阶段开始
+计算，教师成功率不会帮助模型晋级。C0 仍须在自主评测中连续 1M 步达到 97% 成功率才进入
+C1。重启后使用同一配置和断点可继续相应阶段；如果修改了 `teacher_env_steps`，应当开始
+新的实验。旧断点若已经超过教师阶段，不会自动回头补做示范；要体验新 C0 流程需从零训练。
+行为克隆能提供基础动作示范，但不保证结束示范时模型已经收敛，应以自主阶段的
+`success`、`collision` 和独立评测判断效果。
 
 默认配置的 `max_env_steps` 全部为 0，表示**不按固定课程预算强制晋级**。某一级学不会时会继续
 留在该级，直到达到质量门槛或耗尽全局 400M steps。若实验需要防卡死，可为某一级设置正数
@@ -402,7 +519,7 @@ r_train = 0.01 * r_raw
 
 | 级别 | 地图/无人机 | 建筑/禁飞区 | 任务流 | deadline/段 | 成功阈值 | 热身 steps | 连续达标 steps |
 |---|---|---|---|---:|---:|---:|---:|
-| C0 | 120m / 1 | 0 / 0 | 1 个；等待与自由起飞 | 120s | 97% | 5M | 1M |
+| C0 | 120m / 1 | 0 / 0 | 1 个；1M 教师示范后自主起降 | 120s | 97% | 自主 5M | 1M |
 | C1 | 180m / 1 | 3 / 0 | 2 个；开阔单机 | 180s | 96% | 8M | 1M |
 | C2 | 250m / 2 | 8 / 0 | 每机 2 个 | 220s | 94% | 10M | 1.5M |
 | C3 | 350m / 4 | 15 / 0 | 每机 2 个 | 260s | 92% | 15M | 1.5M |

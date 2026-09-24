@@ -13,7 +13,8 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from dronesim.training.buffer import RolloutBuffer
+from dronesim.sim.baseline import RuleBasedController
+from dronesim.training.buffer import RolloutBuffer, TeacherBuffer
 from dronesim.training.config import (
     TrainingConfig,
     automatic_minibatch_size,
@@ -36,6 +37,7 @@ class PPOTrainer:
         self.metrics_path = self.run_dir / "metrics.jsonl"
         self.model = CloudBrainActorCritic(config.model).to(self.device)
         self.ppo = PPOOptimizer(self.model, config.ppo, self.device)
+        self.teacher = RuleBasedController()
         self.global_steps = 0
         self.update_index = 0
         self.stage_index = 0
@@ -51,6 +53,7 @@ class PPOTrainer:
         self.observation, _ = self.env.reset(self._stage_seed())
         self.minibatch_size = self._resolve_minibatch_size()
         self.buffer = self._new_buffer()
+        self.teacher_buffer = self._new_teacher_buffer() if self._using_teacher() else None
 
     def train(self, max_updates: int | None = None, save_final_checkpoint: bool = True) -> None:
         started = time.perf_counter()
@@ -64,26 +67,46 @@ class PPOTrainer:
         while self.global_steps < self.config.ppo.total_env_steps and not self.stop_requested:
             if max_updates is not None and self.update_index >= max_updates:
                 break
+            teacher_mode = self._using_teacher()
             rollout_started = time.perf_counter()
-            self._collect_rollout()
+            if teacher_mode:
+                self._collect_teacher_rollout()
+            else:
+                self._collect_rollout()
             rollout_seconds = time.perf_counter() - rollout_started
             update_started = time.perf_counter()
-            update_metrics = self.ppo.update(self.buffer, self.minibatch_size)
+            if teacher_mode:
+                assert self.teacher_buffer is not None
+                teacher_loss = self.ppo.imitate(
+                    self.teacher_buffer,
+                    self.minibatch_size,
+                    self.config.curriculum[self.stage_index].teacher_update_epochs,
+                )
+                update_metrics = None
+            else:
+                update_metrics = self.ppo.update(self.buffer, self.minibatch_size)
+                teacher_loss = None
             update_seconds = time.perf_counter() - update_started
             batch_steps = self.config.ppo.rollout_steps * self.config.num_envs
             self.global_steps += batch_steps
             self.stage_steps += batch_steps
             self.update_index += 1
             learning_rate = self.ppo.set_progress(self.global_steps)
-            promotion_reason = self._assess_curriculum(batch_steps)
+            promotion_reason = None if teacher_mode else self._assess_curriculum(batch_steps)
             self._log_update(
                 update_metrics,
                 rollout_seconds,
                 update_seconds,
                 learning_rate,
                 started,
+                teacher_loss=teacher_loss,
             )
             self.buffer.clear()
+            if self.teacher_buffer is not None:
+                self.teacher_buffer.clear()
+            teacher_finished = teacher_mode and not self._using_teacher()
+            if teacher_finished:
+                self._finish_teacher_phase()
             if (
                 self.global_steps - self.last_checkpoint_steps
                 >= self.config.ppo.checkpoint_interval_steps
@@ -102,6 +125,38 @@ class PPOTrainer:
         """Finish the current update and save a final checkpoint."""
 
         self.stop_requested = True
+
+    def _using_teacher(self) -> bool:
+        stage = self.config.curriculum[self.stage_index]
+        return self.stage_steps < stage.teacher_env_steps
+
+    def _collect_teacher_rollout(self) -> None:
+        assert self.teacher_buffer is not None
+        for _step in range(self.config.ppo.rollout_steps):
+            action = self.teacher.act(self.env)
+            self.teacher_buffer.add(self.observation["drones"], action)
+            next_observation, _reward, done, info = self.env.step(action)
+            if done.any().item():
+                self._record_completed_episodes(done, info["metrics"])
+                next_observation, _ = self.env.reset_done(done)
+            self.observation = next_observation
+        self.model.train()
+
+    def _finish_teacher_phase(self) -> None:
+        """Start autonomous PPO on fresh episodes with no teacher KPI carryover."""
+
+        self.recent_success.clear()
+        self.recent_collision.clear()
+        self.recent_lateness.clear()
+        self.promotion_qualification_steps = 0
+        self.observation, _ = self.env.reset(self._stage_seed())
+        self.buffer = self._new_buffer()
+        self.teacher_buffer = None
+        self.save_checkpoint(self.checkpoint_dir / "teacher-final.pt")
+        print(
+            f"teacher_removed stage={self.config.curriculum[self.stage_index].name} "
+            f"stage_steps={self.stage_steps:,}; autonomous PPO begins"
+        )
 
     def _collect_rollout(self) -> None:
         self.model.eval()
@@ -157,11 +212,12 @@ class PPOTrainer:
 
     def _log_update(
         self,
-        metrics: PPOUpdateMetrics,
+        metrics: PPOUpdateMetrics | None,
         rollout_seconds: float,
         update_seconds: float,
         learning_rate: float,
         training_started: float,
+        teacher_loss: float | None = None,
     ) -> None:
         samples = self.config.ppo.rollout_steps * self.config.num_envs
         total_seconds = rollout_seconds + update_seconds
@@ -178,12 +234,14 @@ class PPOTrainer:
             "samples_per_second": samples / max(total_seconds, 1e-6),
             "rollout_seconds": rollout_seconds,
             "update_seconds": update_seconds,
-            "policy_loss": metrics.policy_loss,
-            "value_loss": metrics.value_loss,
-            "entropy": metrics.entropy,
-            "approximate_kl": metrics.approximate_kl,
-            "clip_fraction": metrics.clip_fraction,
-            "grad_norm": metrics.grad_norm,
+            "phase": "teacher" if teacher_loss is not None else "ppo",
+            "teacher_loss": teacher_loss,
+            "policy_loss": metrics.policy_loss if metrics else None,
+            "value_loss": metrics.value_loss if metrics else None,
+            "entropy": metrics.entropy if metrics else None,
+            "approximate_kl": metrics.approximate_kl if metrics else None,
+            "clip_fraction": metrics.clip_fraction if metrics else None,
+            "grad_norm": metrics.grad_norm if metrics else None,
             "learning_rate": learning_rate,
             "recent_success": success,
             "recent_collision": collision,
@@ -201,18 +259,27 @@ class PPOTrainer:
         with self.metrics_path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(values, ensure_ascii=False) + "\n")
         if self.update_index % self.config.ppo.log_interval_updates == 0:
-            print(
-                f"steps={self.global_steps:,}/{self.config.ppo.total_env_steps:,} "
-                f"update={self.update_index} stage={stage.name} "
-                f"stage_steps={self.stage_steps:,} "
-                f"sps={values['samples_per_second']:.0f} "
-                f"loss_pi={metrics.policy_loss:.3f} loss_v={metrics.value_loss:.3f} "
-                f"entropy={metrics.entropy:.3f} kl={metrics.approximate_kl:.4f} "
-                f"clip={metrics.clip_fraction:.3f} grad={metrics.grad_norm:.3f} "
-                f"lr={learning_rate:.2e} success={success:.3f} "
-                f"collision={collision:.3f} lateness={lateness:.1f}s "
-                f"qual={self.promotion_qualification_steps:,}/{stage.promotion_hold_steps:,}"
-            )
+            if teacher_loss is not None:
+                print(
+                    f"steps={self.global_steps:,}/{self.config.ppo.total_env_steps:,} "
+                    f"update={self.update_index} stage={stage.name} phase=teacher "
+                    f"teacher_steps={self.stage_steps:,}/{stage.teacher_env_steps:,} "
+                    f"sps={values['samples_per_second']:.0f} imitation_loss={teacher_loss:.4f} "
+                    f"teacher_success={success:.3f} teacher_collision={collision:.3f}"
+                )
+            else:
+                print(
+                    f"steps={self.global_steps:,}/{self.config.ppo.total_env_steps:,} "
+                    f"update={self.update_index} stage={stage.name} phase=ppo "
+                    f"stage_steps={self.stage_steps:,} "
+                    f"sps={values['samples_per_second']:.0f} "
+                    f"loss_pi={metrics.policy_loss:.3f} loss_v={metrics.value_loss:.3f} "
+                    f"entropy={metrics.entropy:.3f} kl={metrics.approximate_kl:.4f} "
+                    f"clip={metrics.clip_fraction:.3f} grad={metrics.grad_norm:.3f} "
+                    f"lr={learning_rate:.2e} success={success:.3f} "
+                    f"collision={collision:.3f} lateness={lateness:.1f}s "
+                    f"qual={self.promotion_qualification_steps:,}/{stage.promotion_hold_steps:,}"
+                )
 
     def _assess_curriculum(self, batch_steps: int) -> str | None:
         if self.stage_index >= len(self.config.curriculum) - 1:
@@ -221,7 +288,7 @@ class PPOTrainer:
         stage = self.config.curriculum[self.stage_index]
         enough_episodes = len(self.recent_success) >= min(50, self.config.num_envs)
         metric_met = (
-            self.stage_steps >= stage.min_env_steps
+            self.stage_steps - stage.teacher_env_steps >= stage.min_env_steps
             and enough_episodes
             and _mean(self.recent_success) >= stage.success_threshold
         )
@@ -251,6 +318,7 @@ class PPOTrainer:
         self.env = self._build_stage_env()
         self.observation, _ = self.env.reset(self._stage_seed())
         self.buffer = self._new_buffer()
+        self.teacher_buffer = self._new_teacher_buffer() if self._using_teacher() else None
         print(
             f"advanced_to_stage={self.config.curriculum[self.stage_index].name} "
             f"from={previous_stage.name} reason={reason} success={previous_success:.3f} "
@@ -269,6 +337,7 @@ class PPOTrainer:
         seed = self._stage_seed()
         self.observation, _ = self.env.reset(seed)
         self.buffer = self._new_buffer()
+        self.teacher_buffer = self._new_teacher_buffer() if self._using_teacher() else None
         print(
             f"refreshed_maps stage={self.config.curriculum[self.stage_index].name} "
             f"batch={self.map_refresh_index} seed={seed}"
@@ -288,6 +357,16 @@ class PPOTrainer:
 
     def _new_buffer(self) -> RolloutBuffer:
         return RolloutBuffer(
+            self.config.ppo.rollout_steps,
+            self.config.num_envs,
+            self.env.max_drones,
+            self.config.model.drone_state_size,
+            self.observation["map_feat"],
+            self.observation["drone_mask"],
+        )
+
+    def _new_teacher_buffer(self) -> TeacherBuffer:
+        return TeacherBuffer(
             self.config.ppo.rollout_steps,
             self.config.num_envs,
             self.env.max_drones,
@@ -345,6 +424,9 @@ class PPOTrainer:
             self.env = self._build_stage_env()
             self.observation, _ = self.env.reset(self._stage_seed())
             self.buffer = self._new_buffer()
+            self.teacher_buffer = self._new_teacher_buffer() if self._using_teacher() else None
+        elif not self._using_teacher():
+            self.teacher_buffer = None
         torch.set_rng_state(state["torch_rng"].cpu())
         if state.get("cuda_rng") is not None and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(state["cuda_rng"])

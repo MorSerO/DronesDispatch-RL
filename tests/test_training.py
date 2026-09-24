@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 from collections import deque
 from pathlib import Path
@@ -8,8 +9,14 @@ from tempfile import TemporaryDirectory
 import torch
 
 from dronesim.maps import ManualMapBuilder, MapBounds
-from dronesim.sim import FleetScenario, TransportTask, save_scenario
-from dronesim.training.buffer import RolloutBuffer
+from dronesim.sim import (
+    FleetScenario,
+    RuleBasedController,
+    TransportTask,
+    run_baseline,
+    save_scenario,
+)
+from dronesim.training.buffer import RolloutBuffer, TeacherBuffer
 from dronesim.training.config import (
     CurriculumStage,
     ModelConfig,
@@ -69,6 +76,49 @@ class TransformerModelTests(unittest.TestCase):
 
 
 class PPOTests(unittest.TestCase):
+    def test_teacher_imitation_reduces_action_error(self) -> None:
+        torch.manual_seed(7)
+        model = CloudBrainActorCritic(tiny_model_config())
+        optimizer = PPOOptimizer(
+            model,
+            PPOConfig(
+                total_env_steps=32,
+                rollout_steps=4,
+                learning_rate=3e-4,
+                minibatch_size=4,
+                auto_minibatch=False,
+                mixed_precision=False,
+            ),
+            torch.device("cpu"),
+        )
+        maps = torch.zeros(4, 4, 64, 64)
+        mask = torch.ones(4, 1, dtype=torch.bool)
+        buffer = TeacherBuffer(4, 4, 1, 22, maps, mask)
+        states = torch.zeros(4, 1, 22)
+        teacher_actions = torch.tensor([[[0.5, 4.0, 2.0]]] * 4)
+        for _step in range(4):
+            buffer.add(states, teacher_actions)
+        observation = {"map_feat": maps, "drones": states, "drone_mask": mask}
+        with torch.no_grad():
+            mean, _value = model(observation)
+            before = (model.decode_actions(mean, mask) - teacher_actions).square().mean()
+        loss = optimizer.imitate(buffer, minibatch_size=4, epochs=4)
+        with torch.no_grad():
+            mean, _value = model(observation)
+            after = (model.decode_actions(mean, mask) - teacher_actions).square().mean()
+        self.assertTrue(torch.isfinite(torch.tensor(loss)))
+        self.assertLess(after.item(), before.item())
+
+    def test_c0_teacher_completes_random_point_to_point_routes(self) -> None:
+        stage = load_training_config("configs/train_20m.yaml").curriculum[0]
+        env = build_curriculum_env(stage, 4, seed=42, device="cpu")
+        try:
+            metrics = run_baseline(env, RuleBasedController())
+            self.assertTrue((metrics["success_rate"] == 1.0).all().item())
+            self.assertTrue((metrics["collision_count"] == 0).all().item())
+        finally:
+            env.close()
+
     def test_gae_handles_terminal_transition(self) -> None:
         buffer = RolloutBuffer(
             3,
@@ -135,6 +185,59 @@ class PPOTests(unittest.TestCase):
         self.assertEqual(drone_counts, sorted(drone_counts))
         self.assertTrue(all(stage.promotion_hold_steps > 0 for stage in config.curriculum))
         self.assertTrue(all(stage.max_env_steps == 0 for stage in config.curriculum))
+        self.assertEqual(config.curriculum[0].teacher_env_steps, 1_000_000)
+        self.assertTrue(all(stage.teacher_env_steps == 0 for stage in config.curriculum[1:]))
+
+    def test_teacher_phase_switches_to_autonomous_ppo_after_resume(self) -> None:
+        stage = CurriculumStage(
+            name="teacher_smoke",
+            map_size=120,
+            drones=1,
+            pads=2,
+            buildings=0,
+            no_fly_zones=0,
+            tasks_per_drone=1,
+            episode_seconds=0.1,
+            teacher_env_steps=2,
+            min_env_steps=10,
+        )
+        with TemporaryDirectory() as directory:
+            config = TrainingConfig(
+                device="cpu",
+                num_envs=1,
+                run_dir=directory,
+                model=tiny_model_config(),
+                ppo=PPOConfig(
+                    total_env_steps=4,
+                    rollout_steps=1,
+                    update_epochs=1,
+                    minibatch_size=1,
+                    auto_minibatch=False,
+                    mixed_precision=False,
+                ),
+                curriculum=(stage,),
+            )
+            trainer = PPOTrainer(config)
+            trainer.train(max_updates=2, save_final_checkpoint=False)
+            teacher_checkpoint = Path(directory) / "checkpoints" / "teacher-final.pt"
+            self.assertTrue(teacher_checkpoint.exists())
+
+            resumed = PPOTrainer(config)
+            resumed.load_checkpoint(teacher_checkpoint)
+            self.assertFalse(resumed._using_teacher())
+            self.assertEqual(len(resumed.recent_success), 0)
+            resumed.train(max_updates=4, save_final_checkpoint=False)
+            rows = [
+                json.loads(line)
+                for line in (Path(directory) / "metrics.jsonl").read_text(
+                    encoding="utf-8"
+                ).splitlines()
+            ]
+            self.assertEqual([row["phase"] for row in rows], ["teacher", "teacher", "ppo", "ppo"])
+            self.assertTrue(all(row["teacher_loss"] is not None for row in rows[:2]))
+            self.assertTrue(all(row["teacher_loss"] is None for row in rows[2:]))
+            self.assertTrue(all(row["policy_loss"] is None for row in rows[:2]))
+            self.assertTrue(all(row["policy_loss"] is not None for row in rows[2:]))
 
     def test_curriculum_requires_sustained_quality_and_resets_on_drop(self) -> None:
         stage = CurriculumStage(

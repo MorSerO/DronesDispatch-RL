@@ -118,3 +118,58 @@ class RolloutBuffer:
 
     def clear(self) -> None:
         self.position = 0
+
+
+class TeacherBuffer:
+    """Store teacher-labeled states without treating them as PPO rollouts."""
+
+    def __init__(
+        self,
+        rollout_steps: int,
+        num_envs: int,
+        max_drones: int,
+        drone_state_size: int,
+        map_features: Tensor,
+        drone_mask: Tensor,
+    ) -> None:
+        self.num_envs = num_envs
+        self.map_features = map_features
+        self.drone_mask = drone_mask
+        self.drones = torch.empty(
+            (rollout_steps, num_envs, max_drones, drone_state_size),
+            dtype=torch.float32,
+            device=map_features.device,
+        )
+        self.actions = torch.empty(
+            (rollout_steps, num_envs, max_drones, 3),
+            dtype=torch.float32,
+            device=map_features.device,
+        )
+        self.position = 0
+
+    def add(self, drones: Tensor, actions: Tensor) -> None:
+        if self.position >= self.drones.shape[0]:
+            raise RuntimeError("teacher buffer is full")
+        self.drones[self.position].copy_(drones)
+        self.actions[self.position].copy_(actions)
+        self.position += 1
+
+    def minibatches(self, minibatch_size: int) -> Iterator[tuple[dict[str, Tensor], Tensor]]:
+        total_samples = self.position * self.num_envs
+        permutation = torch.randperm(total_samples, device=self.drones.device)
+        flat_drones = self.drones[: self.position].flatten(0, 1)
+        flat_actions = self.actions[: self.position].flatten(0, 1)
+        for start in range(0, total_samples, minibatch_size):
+            indices = permutation[start : start + minibatch_size]
+            environment_indices = indices.remainder(self.num_envs)
+            yield (
+                {
+                    "map_feat": self.map_features[environment_indices],
+                    "drones": flat_drones[indices],
+                    "drone_mask": self.drone_mask[environment_indices],
+                },
+                flat_actions[indices],
+            )
+
+    def clear(self) -> None:
+        self.position = 0
