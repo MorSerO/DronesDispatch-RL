@@ -60,13 +60,16 @@ reward:
   collision: 1000.0
   altitude_violation: 300.0
   boundary_violation: 300.0
-  time: 0.01
+  time: 0.1
   energy: 0.02
   overdue: 0.05
   late_delivery: 1.0
   exploration: 0.05
   stagnation: 0.02
   stagnation_grace_seconds: 2.0
+  stagnation_max_seconds: 10.0
+  vertical_progress_weight: 0.5
+  unfinished_task: 100.0
   movement_epsilon: 0.02
   exploration_grid_size: 16
   priority_weight: 0.25

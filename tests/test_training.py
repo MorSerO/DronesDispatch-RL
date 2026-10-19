@@ -5,6 +5,7 @@ import unittest
 from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import torch
 
@@ -199,9 +200,16 @@ class PPOTests(unittest.TestCase):
             tasks_per_drone=1,
             episode_seconds=0.1,
             teacher_env_steps=2,
+            teacher_eval_interval_steps=1,
             min_env_steps=10,
         )
-        with TemporaryDirectory() as directory:
+        with TemporaryDirectory() as directory, patch.object(
+            PPOTrainer, "_evaluate_student",
+            return_value={
+                f"student_{split}_{mode}_success": 1.0
+                for split in ("train", "heldout") for mode in ("deterministic", "sampled")
+            },
+        ):
             config = TrainingConfig(
                 device="cpu",
                 num_envs=1,
@@ -214,6 +222,7 @@ class PPOTests(unittest.TestCase):
                     minibatch_size=1,
                     auto_minibatch=False,
                     mixed_precision=False,
+                    critic_warmup_updates=0,
                 ),
                 curriculum=(stage,),
             )
@@ -266,6 +275,7 @@ class PPOTests(unittest.TestCase):
         trainer.config = TrainingConfig(num_envs=2, curriculum=(stage, final_stage))
         trainer.stage_index = 0
         trainer.stage_steps = 2
+        trainer.ppo_stage_steps = 2
         trainer.promotion_qualification_steps = 0
         trainer.recent_success = deque((0.95, 0.95), maxlen=200)
 

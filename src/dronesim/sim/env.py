@@ -120,6 +120,7 @@ class TensorDroneEnv:
         self.accumulated_overdue = torch.zeros_like(self.distance_travelled)
         self.exploration_cell_count = torch.zeros_like(self.completed_tasks)
         self.stationary_time = torch.zeros(shape, dtype=dtype, device=self.device)
+        self.best_task_cost = self._navigation_cost(self.positions, self._current_target())
         grid_size = self.config.reward.exploration_grid_size
         self.exploration_visits = torch.zeros(
             (self.num_envs, self.max_drones, grid_size * grid_size),
@@ -167,9 +168,7 @@ class TensorDroneEnv:
         priority_weight = torch.where(
             task_valid_before, priority_weight, torch.ones_like(priority_weight)
         )
-        distance_before = torch.linalg.vector_norm(
-            target_before[:, :, :2] - self.positions[:, :, :2], dim=-1
-        )
+        navigation_before = self._navigation_cost(self.positions, target_before)
 
         liftoff = (
             (self.phase == FlightPhase.GROUND)
@@ -294,15 +293,14 @@ class TensorDroneEnv:
             (cell_was_visited | active_task_drone).unsqueeze(-1),
         )
         self.exploration_cell_count += new_exploration_cell.sum(dim=1)
-        distance_after_motion = torch.linalg.vector_norm(
-            target_before[:, :, :2] - self.positions[:, :, :2], dim=-1
-        )
-        per_drone_progress = distance_before - distance_after_motion
-        vertical_movement = (self.positions[:, :, 2] - previous_positions[:, :, 2]).abs()
+        navigation_after = self._navigation_cost(self.positions, target_before)
+        # Only new progress toward the current delivery resets stagnation. Revisiting
+        # cells, bobbing vertically or repeating the same approach cannot reset it.
         meaningful_activity = (
-            new_exploration_cell
-            | (per_drone_progress >= reward_config.movement_epsilon)
-            | (vertical_movement >= reward_config.movement_epsilon)
+            self.best_task_cost - navigation_after >= reward_config.movement_epsilon
+        )
+        self.best_task_cost = torch.where(
+            active_task_drone & meaningful_activity, navigation_after, self.best_task_cost
         )
         self.stationary_time = torch.where(
             active_task_drone & ~meaningful_activity,
@@ -311,7 +309,7 @@ class TensorDroneEnv:
         )
         stagnation_excess = (
             self.stationary_time - reward_config.stagnation_grace_seconds
-        ).clamp_min(0.0)
+        ).clamp(0.0, reward_config.stagnation_max_seconds)
         stagnating = active_task_drone & (stagnation_excess > 0.0)
 
         target_after_motion = self._current_target()
@@ -353,6 +351,11 @@ class TensorDroneEnv:
         self.task_index = self.task_index + touchdown.to(torch.long)
         self.phase = torch.where(
             touchdown, torch.full_like(self.phase, FlightPhase.GROUND), self.phase
+        )
+        self.best_task_cost = torch.where(
+            touchdown,
+            self._navigation_cost(self.positions, self._current_target()),
+            self.best_task_cost,
         )
 
         horizontal_speed = torch.linalg.vector_norm(self.velocities[:, :, :2], dim=-1)
@@ -440,8 +443,12 @@ class TensorDroneEnv:
             | energy_terminal
             | time_terminal
         )
+        failed_terminal = live_env & self.done & ~all_tasks_complete
+        unfinished_tasks = (
+            self.scenario_batch.task_count - self.task_index
+        ).clamp_min(0).sum(dim=1)
 
-        weighted_progress = per_drone_progress * priority_weight
+        weighted_progress = (navigation_before - navigation_after) * priority_weight
         weighted_completion = touchdown * priority_weight
         weighted_overdue = current_overdue * priority_weight
         weighted_lateness = task_lateness * priority_weight
@@ -453,12 +460,14 @@ class TensorDroneEnv:
             - reward_config.collision * collision.any(dim=1)
             - reward_config.altitude_violation * safety_events.altitude_violation.any(dim=1)
             - reward_config.boundary_violation * safety_events.boundary_violation.any(dim=1)
-            - reward_config.time * self.dt
+            - reward_config.time * self.dt * live_env
             - reward_config.energy * energy_delta.sum(dim=1)
             - reward_config.overdue * weighted_overdue.sum(dim=1) * self.dt
             - reward_config.late_delivery * weighted_lateness.sum(dim=1)
             - reward_config.stagnation * stagnation_excess.sum(dim=1) * self.dt
+            - reward_config.unfinished_task * unfinished_tasks * failed_terminal
         ).to(self.maps.bounds.dtype)
+        reward = torch.where(live_env, reward, torch.zeros_like(reward))
 
         events = safety_events.as_dict()
         events.update(
@@ -478,6 +487,7 @@ class TensorDroneEnv:
                 "priority_weight": priority_weight,
                 "episode_complete": all_tasks_complete,
                 "timeout": time_terminal,
+                "failed_terminal": failed_terminal,
             }
         )
         observation = self._observation()
@@ -520,6 +530,11 @@ class TensorDroneEnv:
         )
         self.stationary_time = torch.where(
             drone_select, torch.zeros_like(self.stationary_time), self.stationary_time
+        )
+        self.best_task_cost = torch.where(
+            drone_select,
+            self._navigation_cost(self.positions, self._current_target()),
+            self.best_task_cost,
         )
         visit_select = done_mask[:, None, None]
         self.exploration_visits = torch.where(
@@ -579,6 +594,14 @@ class TensorDroneEnv:
             "flight_time": self.flight_time,
             "exploration_cell_count": self.exploration_cell_count,
         }
+
+    def _navigation_cost(self, positions: Tensor, target: Tensor) -> Tensor:
+        """Distance plus altitude-profile error supplies launch and landing progress."""
+        distance = torch.linalg.vector_norm(target[..., :2] - positions[..., :2], dim=-1)
+        desired_altitude = target[..., 2] + (distance * 0.25).clamp(max=30.0)
+        return distance + self.config.reward.vertical_progress_weight * (
+            positions[..., 2] - desired_altitude
+        ).abs()
 
     def snapshot(self, env_index: int = 0) -> dict[str, Any]:
         if not 0 <= env_index < self.num_envs:

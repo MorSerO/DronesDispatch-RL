@@ -166,7 +166,11 @@ def train_main() -> None:
     parser.add_argument("--device")
     parser.add_argument("--num-envs", type=int)
     parser.add_argument("--total-steps", type=int)
-    parser.add_argument("--resume", type=Path)
+    initialization = parser.add_mutually_exclusive_group()
+    initialization.add_argument("--resume", type=Path)
+    initialization.add_argument(
+        "--warm-start", type=Path, help="reuse policy weights with fresh training and student gate"
+    )
     parser.add_argument("--max-updates", type=int)
     arguments = parser.parse_args()
     config = load_training_config(arguments.config)
@@ -187,6 +191,8 @@ def train_main() -> None:
         signal.signal(signal.SIGTERM, request_stop)
     if arguments.resume is not None:
         trainer.load_checkpoint(arguments.resume)
+    elif arguments.warm_start is not None:
+        trainer.warm_start(arguments.warm_start)
     trainer.train(max_updates=arguments.max_updates)
 
 
@@ -240,6 +246,7 @@ def evaluate_main() -> None:
     parser.add_argument("--episodes", type=int, default=128)
     parser.add_argument("--num-envs", type=int, default=16)
     parser.add_argument("--seed", type=int, default=1_000_042)
+    parser.add_argument("--stochastic", action="store_true", help="evaluate sampled policy actions")
     arguments = parser.parse_args()
     result = evaluate_checkpoint(
         load_training_config(arguments.config),
@@ -249,6 +256,7 @@ def evaluate_main() -> None:
         num_envs=arguments.num_envs,
         device=arguments.device,
         seed=arguments.seed,
+        deterministic=not arguments.stochastic,
         scenario_path=arguments.scenario,
         episode_seconds=arguments.episode_seconds,
     )

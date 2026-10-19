@@ -72,13 +72,16 @@ class RewardConfig:
     collision: float = 1000.0
     altitude_violation: float = 300.0
     boundary_violation: float = 300.0
-    time: float = 0.01
+    time: float = 0.1
     energy: float = 0.02
     overdue: float = 0.05
     late_delivery: float = 1.0
     exploration: float = 0.05
     stagnation: float = 0.02
     stagnation_grace_seconds: float = 2.0
+    stagnation_max_seconds: float = 10.0
+    vertical_progress_weight: float = 0.5
+    unfinished_task: float = 100.0
     movement_epsilon: float = 0.02
     exploration_grid_size: int = 16
     priority_weight: float = 0.25
@@ -98,6 +101,9 @@ class RewardConfig:
                 self.exploration,
                 self.stagnation,
                 self.stagnation_grace_seconds,
+                self.stagnation_max_seconds,
+                self.vertical_progress_weight,
+                self.unfinished_task,
                 self.movement_epsilon,
                 self.priority_weight,
             )

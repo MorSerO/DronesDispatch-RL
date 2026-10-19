@@ -21,6 +21,8 @@ class ModelConfig:
     dropout: float = 0.0
     horizontal_speed_max: float = 20.0
     vertical_speed_max: float = 5.0
+    initial_action_std: tuple[float, float, float] = (0.06, 0.06, 0.06)
+    maximum_action_std: tuple[float, float, float] = (0.15, 0.12, 0.10)
 
     def __post_init__(self) -> None:
         if self.d_model % self.num_heads:
@@ -39,16 +41,25 @@ class ModelConfig:
             raise ValueError("model dimensions must be positive")
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout must be in [0, 1)")
+        if len(self.initial_action_std) != 3 or len(self.maximum_action_std) != 3:
+            raise ValueError("action standard deviations must have three dimensions")
+        if any(
+            not 0.0068 <= initial <= maximum <= 1.0
+            for initial, maximum in zip(
+                self.initial_action_std, self.maximum_action_std, strict=True
+            )
+        ):
+            raise ValueError("action std must satisfy 0.0068 <= initial <= maximum <= 1")
 
 
 @dataclass(frozen=True, slots=True)
 class PPOConfig:
     total_env_steps: int = 400_000_000
-    rollout_steps: int = 256
+    rollout_steps: int = 512
     learning_rate: float = 1.2e-4
     final_learning_rate: float = 1.2e-5
-    gamma: float = 0.995
-    gae_lambda: float = 0.95
+    gamma: float = 0.9995
+    gae_lambda: float = 0.98
     reward_scale: float = 0.01
     update_epochs: int = 4
     minibatch_size: int = 512
@@ -56,7 +67,12 @@ class PPOConfig:
     clip_coefficient: float = 0.2
     value_clip_coefficient: float = 0.2
     value_loss_coefficient: float = 0.5
-    entropy_coefficient: float = 0.01
+    entropy_coefficient: float = 0.001
+    critic_warmup_updates: int = 8
+    critic_pretrain_epochs: int = 1
+    transition_env_steps: int = 1_000_000
+    transition_learning_rate_scale: float = 0.25
+    transition_imitation_coefficient: float = 0.5
     max_grad_norm: float = 0.5
     target_kl: float = 0.025
     normalize_advantages: bool = True
@@ -83,6 +99,15 @@ class PPOConfig:
             raise ValueError("reward_scale must be positive")
         if self.amp_dtype not in ("float16", "bfloat16"):
             raise ValueError("amp_dtype must be float16 or bfloat16")
+        if (
+            self.critic_warmup_updates < 0
+            or self.critic_pretrain_epochs <= 0
+            or self.transition_env_steps < 0
+            or not 0 < self.transition_learning_rate_scale <= 1
+            or self.transition_imitation_coefficient < 0
+            or self.target_kl <= 0
+        ):
+            raise ValueError("invalid PPO transition settings")
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +130,9 @@ class CurriculumStage:
     max_env_steps: int = 0
     teacher_env_steps: int = 0
     teacher_update_epochs: int = 1
+    teacher_eval_interval_steps: int = 100_000
+    teacher_map_refresh_interval_steps: int = 65_536
+    teacher_min_control_probability: float = 0.2
 
     def __post_init__(self) -> None:
         if (
@@ -134,6 +162,12 @@ class CurriculumStage:
             raise ValueError("max_env_steps must exceed min_env_steps or be 0 to disable it")
         if not 0.0 < self.success_threshold <= 1.0:
             raise ValueError("success_threshold must be in (0, 1]")
+        if (
+            self.teacher_eval_interval_steps <= 0
+            or self.teacher_map_refresh_interval_steps <= 0
+            or not 0.0 <= self.teacher_min_control_probability <= 1.0
+        ):
+            raise ValueError("invalid teacher evaluation or control settings")
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +176,9 @@ class TrainingConfig:
     device: str = "auto"
     num_envs: int = 64
     map_refresh_interval_steps: int = 2_000_000
-    run_dir: str = "artifacts/training/cloud-brain-20m"
+    evaluation_interval_steps: int = 250_000
+    evaluation_num_envs: int = 64
+    run_dir: str = "artifacts/training/cloud-brain-20m-v2"
     model: ModelConfig = field(default_factory=ModelConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
     curriculum: tuple[CurriculumStage, ...] = field(default_factory=tuple)
@@ -152,6 +188,8 @@ class TrainingConfig:
             raise ValueError("num_envs and map_refresh_interval_steps must be positive")
         if not self.curriculum:
             raise ValueError("at least one curriculum stage is required")
+        if self.evaluation_interval_steps <= 0 or self.evaluation_num_envs <= 0:
+            raise ValueError("evaluation settings must be positive")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -168,7 +206,9 @@ def load_training_config(path: str | Path) -> TrainingConfig:
         device=str(data.get("device", "auto")),
         num_envs=int(data.get("num_envs", 64)),
         map_refresh_interval_steps=int(data.get("map_refresh_interval_steps", 2_000_000)),
-        run_dir=str(data.get("run_dir", "artifacts/training/cloud-brain-20m")),
+        evaluation_interval_steps=int(data.get("evaluation_interval_steps", 250_000)),
+        evaluation_num_envs=int(data.get("evaluation_num_envs", 64)),
+        run_dir=str(data.get("run_dir", "artifacts/training/cloud-brain-20m-v2")),
         model=ModelConfig(**data.get("model", {})),
         ppo=PPOConfig(**data.get("ppo", {})),
         curriculum=stages,

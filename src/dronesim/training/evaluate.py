@@ -22,6 +22,10 @@ class EvaluationResult:
     mean_success_rate: float
     collision_rate: float
     mean_lateness_seconds: float
+    timeout_rate: float = 0.0
+    boundary_violation_rate: float = 0.0
+    altitude_violation_rate: float = 0.0
+    deadline_miss_rate: float = 0.0
 
 
 def evaluate_checkpoint(
@@ -35,12 +39,14 @@ def evaluate_checkpoint(
     seed: int = 1_000_042,
     scenario_path: str | Path | None = None,
     episode_seconds: float | None = None,
+    deterministic: bool = True,
 ) -> EvaluationResult:
     if episodes <= 0 or num_envs <= 0:
         raise ValueError("episodes and num_envs must be positive")
     if episode_seconds is not None and episode_seconds <= 0:
         raise ValueError("episode_seconds must be positive")
     resolved_device = _resolve_device(device or config.device)
+    num_envs = min(num_envs, episodes)
     state = torch.load(checkpoint_path, map_location=resolved_device, weights_only=False)
     if scenario_path is None:
         selected_stage = int(state.get("stage_index", 0)) if stage_index is None else stage_index
@@ -63,17 +69,20 @@ def evaluate_checkpoint(
     model = CloudBrainActorCritic(config.model).to(resolved_device)
     model.load_state_dict(state["model"])
     model.eval()
+    torch.manual_seed(seed)
     observation, _ = env.reset(seed)
     running_return = torch.zeros(num_envs, device=resolved_device)
     episode_returns: list[float] = []
     success_rates: list[float] = []
     collisions: list[float] = []
     lateness: list[float] = []
+    failures = {key: [] for key in ("timeout", "boundary", "altitude", "deadline")}
     amp_enabled = config.ppo.mixed_precision and resolved_device.type == "cuda"
     amp_dtype = torch.bfloat16 if config.ppo.amp_dtype == "bfloat16" else torch.float16
 
     try:
         while len(episode_returns) < episodes:
+            live = ~env.done
             with (
                 torch.no_grad(),
                 torch.autocast(
@@ -82,13 +91,12 @@ def evaluate_checkpoint(
                     enabled=amp_enabled,
                 ),
             ):
-                actions, _, _, _ = model.act(observation, deterministic=True)
+                actions, _, _, _ = model.act(observation, deterministic=deterministic)
             next_observation, reward, done, info = env.step(actions.float())
             running_return += reward
-            if done.any().item():
-                indices = done.nonzero(as_tuple=False).squeeze(-1)
-                remaining = episodes - len(episode_returns)
-                indices = indices[:remaining]
+            newly_done = done & live
+            if newly_done.any().item():
+                indices = newly_done.nonzero(as_tuple=False).squeeze(-1)
                 metrics = info["metrics"]
                 episode_returns.extend(running_return[indices].detach().cpu().tolist())
                 success_rates.extend(metrics["success_rate"][indices].detach().cpu().tolist())
@@ -96,9 +104,31 @@ def evaluate_checkpoint(
                     (metrics["collision_count"][indices] > 0).float().detach().cpu().tolist()
                 )
                 lateness.extend(metrics["total_lateness"][indices].detach().cpu().tolist())
-                running_return[done] = 0.0
-                next_observation, _ = env.reset_done(done)
+                rates = {
+                    "timeout": info["events"]["timeout"].float(),
+                    "boundary": (metrics["boundary_violation_count"] > 0).float(),
+                    "altitude": (metrics["altitude_violation_count"] > 0).float(),
+                    "deadline": (
+                        metrics["deadline_miss_count"] / metrics["total_tasks"].clamp_min(1)
+                    ),
+                }
+                for key, value in rates.items():
+                    failures[key].extend(value[indices].detach().cpu().tolist())
             observation = next_observation
+            if done.all().item() and len(episode_returns) < episodes:
+                # Complete every environment in a wave before moving on. Resetting
+                # fast failures early biases episode-count evaluation against slow successes.
+                env.close()
+                count = min(num_envs, episodes - len(episode_returns))
+                batch_seed = seed + len(episode_returns) * 1009
+                if scenario_path is None:
+                    env = build_curriculum_env(stage, count, batch_seed, resolved_device)
+                else:
+                    env = TensorDroneEnv(
+                        [scenario] * count, config=simulator_config, device=resolved_device
+                    )
+                observation, _ = env.reset(batch_seed)
+                running_return = torch.zeros(count, device=resolved_device)
     finally:
         env.close()
 
@@ -109,6 +139,10 @@ def evaluate_checkpoint(
         mean_success_rate=_mean(success_rates),
         collision_rate=_mean(collisions),
         mean_lateness_seconds=_mean(lateness),
+        timeout_rate=_mean(failures["timeout"]),
+        boundary_violation_rate=_mean(failures["boundary"]),
+        altitude_violation_rate=_mean(failures["altitude"]),
+        deadline_miss_rate=_mean(failures["deadline"]),
     )
 
 

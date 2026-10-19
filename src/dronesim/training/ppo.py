@@ -20,6 +20,9 @@ class PPOUpdateMetrics:
     clip_fraction: float
     grad_norm: float
     epochs_completed: int
+    post_update_kl: float = 0.0
+    optimizer_steps: int = 0
+    imitation_loss: float = 0.0
 
 
 class PPOOptimizer:
@@ -59,22 +62,8 @@ class PPOOptimizer:
                     enabled=self.amp_enabled,
                 ):
                     mean, _value = self.model(observation)
-                    predicted = self.model.decode_actions(
-                        mean, observation["drone_mask"]
-                    ).float()
-                    target = teacher_action.float()
-                    heading_error = 1.0 - torch.cos(predicted[..., 0] - target[..., 0])
-                    speed_error = (
-                        (predicted[..., 1] - target[..., 1])
-                        / self.model.config.horizontal_speed_max
-                    ).square()
-                    vertical_error = (
-                        (predicted[..., 2] - target[..., 2])
-                        / self.model.config.vertical_speed_max
-                    ).square()
-                    loss = (
-                        ((heading_error + speed_error + vertical_error) * mask).sum()
-                        / active_count
+                    loss = action_imitation_loss(
+                        self.model, mean, teacher_action, mask, active_count
                     )
                 self.optimizer.zero_grad(set_to_none=True)
                 self.scaler.scale(loss).backward()
@@ -86,8 +75,46 @@ class PPOOptimizer:
                 updates += 1
         return total_loss / updates
 
-    def update(self, buffer: RolloutBuffer, minibatch_size: int) -> PPOUpdateMetrics:
+    def pretrain_value(self, buffer: RolloutBuffer, minibatch_size: int) -> PPOUpdateMetrics:
+        """Fit only the value head, leaving the policy and shared representation intact."""
+        if buffer.position != buffer.rollout_steps:
+            raise ValueError("critic pretraining requires a complete rollout")
+        self.model.eval()
+        losses, gradients = [], []
+        for _epoch in range(self.config.critic_pretrain_epochs):
+            for batch in buffer.minibatches(minibatch_size):
+                with torch.autocast(
+                    self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled
+                ):
+                    _, value = self.model(batch.observation, detach_value_features=True)
+                    loss = 0.5 * (value.float() - batch.returns).square().mean()
+                self.optimizer.zero_grad(set_to_none=True)
+                self.scaler.scale(loss).backward()
+                self.scaler.unscale_(self.optimizer)
+                gradient = torch.nn.utils.clip_grad_norm_(
+                    self.model.value_head.parameters(), self.config.max_grad_norm
+                )
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                losses.append(float(loss.detach()))
+                gradients.append(float(gradient))
+        return PPOUpdateMetrics(
+            0.0, sum(losses) / len(losses), 0.0, 0.0, 0.0,
+            sum(gradients) / len(gradients), self.config.critic_pretrain_epochs,
+            optimizer_steps=len(losses),
+        )
+
+    def update(
+        self, buffer: RolloutBuffer, minibatch_size: int,
+        *, imitation_coefficient: float = 0.0,
+    ) -> PPOUpdateMetrics:
         config = self.config
+        if buffer.position != buffer.rollout_steps:
+            raise ValueError("PPO requires a complete rollout")
+        # Match rollout mode even when a nonzero dropout was configured.
+        self.model.eval()
+        if imitation_coefficient and not buffer.has_teacher_actions:
+            raise ValueError("PPO imitation requires teacher labels for every rollout state")
         totals = {
             "policy": 0.0,
             "value": 0.0,
@@ -95,6 +122,7 @@ class PPOOptimizer:
             "kl": 0.0,
             "clip": 0.0,
             "grad": 0.0,
+            "imitation": 0.0,
         }
         updates = 0
         epochs_completed = 0
@@ -115,11 +143,18 @@ class PPOOptimizer:
                     dtype=self.amp_dtype,
                     enabled=self.amp_enabled,
                 ):
-                    new_log_probability, entropy, new_value = self.model.evaluate_actions(
-                        batch.observation, batch.raw_actions
-                    )
+                    mean, new_value = self.model(batch.observation)
+                    distribution = self.model.distribution(mean)
+                    new_log_probability = distribution.log_prob(batch.raw_actions).sum(-1)
+                    entropy = distribution.entropy().sum(-1)
                     log_ratio = new_log_probability - batch.old_log_probabilities
                     ratio = log_ratio.exp()
+                    approximate_kl = (((ratio - 1.0) - log_ratio) * mask_float).sum()
+                    approximate_kl = approximate_kl / active_count
+                    # Check before applying another update to a policy already outside the limit.
+                    if float(approximate_kl.detach()) > config.target_kl:
+                        stop_early = True
+                        break
                     expanded_advantage = batch.advantages[:, None]
                     unclipped = -expanded_advantage * ratio
                     clipped = -expanded_advantage * ratio.clamp(
@@ -140,10 +175,16 @@ class PPOOptimizer:
                     value_loss = (
                         0.5 * torch.maximum(value_loss_unclipped, value_loss_clipped).mean()
                     )
+                    imitation_loss = mean.new_zeros(())
+                    if imitation_coefficient:
+                        imitation_loss = action_imitation_loss(
+                            self.model, mean, batch.teacher_actions, mask_float, active_count
+                        )
                     loss = (
                         policy_loss
                         + config.value_loss_coefficient * value_loss
                         - config.entropy_coefficient * entropy_mean
+                        + imitation_coefficient * imitation_loss
                     )
 
                 self.optimizer.zero_grad(set_to_none=True)
@@ -154,6 +195,7 @@ class PPOOptimizer:
                 )
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
+                self.model.constrain_action_std()
 
                 with torch.no_grad():
                     approximate_kl = ((ratio - 1.0) - log_ratio) * mask_float
@@ -167,10 +209,8 @@ class PPOOptimizer:
                 totals["kl"] += float(approximate_kl.detach())
                 totals["clip"] += float(clip_fraction.detach())
                 totals["grad"] += float(grad_norm.detach())
+                totals["imitation"] += float(imitation_loss.detach())
                 updates += 1
-                if float(approximate_kl) > config.target_kl:
-                    stop_early = True
-                    break
             epochs_completed = epoch + 1
             if stop_early:
                 break
@@ -183,9 +223,28 @@ class PPOOptimizer:
             clip_fraction=totals["clip"] / divisor,
             grad_norm=totals["grad"] / divisor,
             epochs_completed=epochs_completed,
+            post_update_kl=self.rollout_kl(buffer, minibatch_size),
+            optimizer_steps=updates,
+            imitation_loss=totals["imitation"] / divisor,
         )
 
-    def set_progress(self, completed_steps: int) -> float:
+    @torch.no_grad()
+    def rollout_kl(self, buffer: RolloutBuffer, minibatch_size: int) -> float:
+        total, count = 0.0, 0
+        for batch in buffer.minibatches(minibatch_size):
+            with torch.autocast(
+                self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled
+            ):
+                log_probability, _, _ = self.model.evaluate_actions(
+                    batch.observation, batch.raw_actions
+                )
+            mask = batch.observation["drone_mask"]
+            log_ratio = log_probability - batch.old_log_probabilities
+            total += float((((log_ratio.exp() - 1) - log_ratio) * mask).sum())
+            count += int(mask.sum())
+        return total / max(1, count)
+
+    def set_progress(self, completed_steps: int, transition_fraction: float = 1.0) -> float:
         config = self.config
         if not config.anneal_learning_rate:
             learning_rate = config.learning_rate
@@ -194,6 +253,9 @@ class PPOOptimizer:
             learning_rate = config.learning_rate + fraction * (
                 config.final_learning_rate - config.learning_rate
             )
+        learning_rate *= config.transition_learning_rate_scale + (
+            1.0 - config.transition_learning_rate_scale
+        ) * min(1.0, max(0.0, transition_fraction))
         for group in self.optimizer.param_groups:
             group["lr"] = learning_rate
         return learning_rate
@@ -208,3 +270,16 @@ class PPOOptimizer:
         self.optimizer.load_state_dict(state["optimizer"])
         if state.get("scaler"):
             self.scaler.load_state_dict(state["scaler"])
+
+
+def action_imitation_loss(
+    model: CloudBrainActorCritic, mean: torch.Tensor, target: torch.Tensor,
+    mask: torch.Tensor, active_count: torch.Tensor,
+) -> torch.Tensor:
+    """Periodic heading error and speed errors in comparable physical scales."""
+    predicted = model.decode_actions(mean, mask.bool()).float()
+    target = target.float()
+    heading = 1.0 - torch.cos(predicted[..., 0] - target[..., 0])
+    speed = ((predicted[..., 1] - target[..., 1]) / model.config.horizontal_speed_max).square()
+    vertical = ((predicted[..., 2] - target[..., 2]) / model.config.vertical_speed_max).square()
+    return ((heading + speed + vertical) * mask).sum() / active_count

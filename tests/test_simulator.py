@@ -269,6 +269,7 @@ class TensorSimulatorTests(unittest.TestCase):
         scenario = generate_scenario(empty_map(), 1, 1, seed=2)
         env = TensorDroneEnv([scenario, scenario], device="cpu")
         env.positions[:, 0] = torch.tensor([24.99, 20.0, 10.0])
+        env.best_task_cost = env._navigation_cost(env.positions, env.target_positions)
         env.phase[:, 0] = FlightPhase.CRUISE
         env.stationary_time[0, 0] = env.config.reward.stagnation_grace_seconds
         actions = torch.tensor([[[0.0, 0.0, 0.0]], [[0.0, 5.0, 0.0]]])

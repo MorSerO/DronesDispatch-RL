@@ -17,6 +17,7 @@ class RolloutBatch:
     old_values: Tensor
     advantages: Tensor
     returns: Tensor
+    teacher_actions: Tensor | None = None
 
 
 class RolloutBuffer:
@@ -45,6 +46,8 @@ class RolloutBuffer:
             dtype=torch.float32,
             device=self.device,
         )
+        self.teacher_actions = torch.empty_like(self.raw_actions)
+        self.has_teacher_actions = False
         self.log_probabilities = torch.empty(
             (rollout_steps, num_envs, max_drones),
             dtype=torch.float32,
@@ -67,6 +70,7 @@ class RolloutBuffer:
         rewards: Tensor,
         dones: Tensor,
         values: Tensor,
+        teacher_actions: Tensor | None = None,
     ) -> None:
         if self.position >= self.rollout_steps:
             raise RuntimeError("rollout buffer is full")
@@ -77,6 +81,13 @@ class RolloutBuffer:
         self.rewards[index].copy_(rewards)
         self.dones[index].copy_(dones)
         self.values[index].copy_(values)
+        if teacher_actions is not None:
+            if index > 0 and not self.has_teacher_actions:
+                raise ValueError("teacher labels must cover the entire rollout")
+            self.teacher_actions[index].copy_(teacher_actions)
+            self.has_teacher_actions = True
+        elif self.has_teacher_actions:
+            raise ValueError("teacher labels must cover the entire rollout")
         self.position += 1
 
     def compute_gae(self, last_value: Tensor, gamma: float, gae_lambda: float) -> None:
@@ -114,10 +125,15 @@ class RolloutBuffer:
                 old_values=flat_values[indices],
                 advantages=flat_advantages[indices],
                 returns=flat_returns[indices],
+                teacher_actions=(
+                    self.teacher_actions.flatten(0, 1)[indices]
+                    if self.has_teacher_actions else None
+                ),
             )
 
     def clear(self) -> None:
         self.position = 0
+        self.has_teacher_actions = False
 
 
 class TeacherBuffer:

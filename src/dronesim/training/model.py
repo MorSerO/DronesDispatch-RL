@@ -72,11 +72,12 @@ class CloudBrainActorCritic(nn.Module):
             nn.GELU(),
             nn.Linear(model.head_hidden_size, 1),
         )
-        self.log_std = nn.Parameter(torch.full((3,), -0.5))
+        self.log_std = nn.Parameter(torch.tensor(model.initial_action_std).log())
         self._initialize()
 
     def forward(
-        self, observation: Mapping[str, Tensor] | BatchedObservation
+        self, observation: Mapping[str, Tensor] | BatchedObservation,
+        *, detach_value_features: bool = False,
     ) -> tuple[Tensor, Tensor]:
         map_token = self.map_encoder(observation["map_feat"]).unsqueeze(1)
         map_token = map_token + self.map_type_embedding
@@ -87,7 +88,8 @@ class CloudBrainActorCritic(nn.Module):
         padding_mask = torch.cat((map_mask, ~observation["drone_mask"]), dim=1)
         encoded = self.output_norm(self.transformer(tokens, src_key_padding_mask=padding_mask))
         action_mean = self.policy_head(encoded[:, 1:])
-        value = self.value_head(encoded[:, 0]).squeeze(-1)
+        value_features = encoded[:, 0].detach() if detach_value_features else encoded[:, 0]
+        value = self.value_head(value_features).squeeze(-1)
         action_mean = torch.where(
             observation["drone_mask"].unsqueeze(-1),
             action_mean,
@@ -96,8 +98,16 @@ class CloudBrainActorCritic(nn.Module):
         return action_mean, value
 
     def distribution(self, action_mean: Tensor) -> Normal:
-        std = self.log_std.clamp(-5.0, 2.0).exp().view(1, 1, 3)
+        maximum = self.log_std.new_tensor(self.config.maximum_action_std).log()
+        std = torch.minimum(self.log_std.clamp_min(-5.0), maximum).exp().view(1, 1, 3)
         return Normal(action_mean.float(), std)
+
+    @torch.no_grad()
+    def constrain_action_std(self, *, reset: bool = False) -> None:
+        if reset:
+            self.log_std.copy_(self.log_std.new_tensor(self.config.initial_action_std).log())
+        maximum = self.log_std.new_tensor(self.config.maximum_action_std).log()
+        self.log_std.copy_(torch.minimum(self.log_std.clamp_min(-5.0), maximum))
 
     @torch.no_grad()
     def act(

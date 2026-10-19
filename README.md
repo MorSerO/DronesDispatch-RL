@@ -115,7 +115,7 @@ tail -f logs/train.log
 ```bash
 nvidia-smi
 pgrep -af dronesim-train
-tail -n 1 artifacts/training/cloud-brain-20m/metrics.jsonl
+tail -n 1 artifacts/training/cloud-brain-20m-v2/metrics.jsonl
 ```
 
 安全停止时，如果仍在启动训练的同一个终端，可直接使用保存的进程号；重新登录后先用
@@ -132,7 +132,7 @@ tail -f logs/train.log
 ```bash
 nohup env PYTHONUNBUFFERED=1 "$CONDA_PREFIX/bin/dronesim-train" \
   --config configs/train_20m.yaml --device cuda:0 \
-  --resume artifacts/training/cloud-brain-20m/checkpoints/final.pt \
+  --resume artifacts/training/cloud-brain-20m-v2/checkpoints/final.pt \
   > logs/train-resume.log 2>&1 </dev/null &
 ```
 
@@ -188,7 +188,7 @@ docker compose logs -f trainer
 docker compose stop -t 300 trainer
 docker compose run --rm trainer dronesim-train \
   --config configs/train_20m.yaml --device cuda:0 \
-  --resume artifacts/training/cloud-brain-20m/checkpoints/final.pt
+  --resume artifacts/training/cloud-brain-20m-v2/checkpoints/final.pt
 ```
 
 容器收到 `SIGTERM`/`Ctrl+C` 后会完成当前 PPO update 并写 `final.pt`；Compose 提供 5 分钟
@@ -290,21 +290,22 @@ WebAgg，在默认浏览器中打开同一套编辑界面；无需修改命令�
 .\.venv\Scripts\dronesim-train.exe --config configs\train_20m.yaml --device cuda:0
 ```
 
-断点默认每 5M steps 写入 `artifacts/training/cloud-brain-20m/checkpoints/`。恢复时使用：
+断点默认每 5M steps 写入 `artifacts/training/cloud-brain-20m-v2/checkpoints/`。恢复时使用：
 
 ```powershell
-.\.venv\Scripts\dronesim-train.exe --config configs\train_20m.yaml --resume artifacts\training\cloud-brain-20m\checkpoints\step-5000000.pt
+.\.venv\Scripts\dronesim-train.exe --config configs\train_20m.yaml --resume artifacts\training\cloud-brain-20m-v2\checkpoints\step-5000000.pt
 ```
 
 查看曲线：
 
 ```powershell
-.\.venv\Scripts\tensorboard.exe --logdir artifacts\training\cloud-brain-20m\tensorboard
+.\.venv\Scripts\tensorboard.exe --logdir artifacts\training\cloud-brain-20m-v2\tensorboard
 ```
 
 `metrics.jsonl` 同时记录 throughput、policy/value loss、entropy、KL、梯度范数、成功率、
-碰撞率和迟到时间。C0 示范期还会记录 `phase=teacher` 和 `teacher_loss`；切换后
-`phase=ppo`。快速冒烟测试可追加 `--total-steps 32768 --max-updates 2`；这只验证程序，
+碰撞率、超时率、越界率、逾期率、episode return 和动作标准差。C0 示范期记录
+`phase=teacher` 和 `teacher_loss`；通过学生验收后先进入 `phase=critic_warmup`，再进入
+`phase=ppo`。快速冒烟测试可追加 `--total-steps 65536 --max-updates 2`；这只验证程序，
 不能产生可用策略，也不会完整跑完默认 C0 教师阶段。
 
 ### 训练终端输出说明
@@ -312,7 +313,7 @@ WebAgg，在默认浏览器中打开同一套编辑界面；无需修改命令�
 训练启动时会先输出一次运行配置，例如：
 
 ```text
-model_parameters=20,547,527 device=cuda:0 num_envs=64 rollout=256 batch_steps=16384 minibatch=256 amp=True amp_dtype=bfloat16
+model_parameters=20,547,527 device=cuda:0 num_envs=64 rollout=512 batch_steps=32768 minibatch=256 amp=True amp_dtype=bfloat16
 ```
 
 | 字段 | 意义 |
@@ -327,11 +328,12 @@ model_parameters=20,547,527 device=cuda:0 num_envs=64 rollout=256 batch_steps=16
 | `amp_dtype` | 混合精度类型；当前默认 `bfloat16` |
 
 之后每次参数更新输出一行实时状态。C0 示范期显示
-`phase=teacher`、`teacher_steps`、`imitation_loss`、`teacher_success` 和
-`teacher_collision`；撤去老师后显示 PPO 指标，含 `phase=ppo`：
+`phase=teacher`、`teacher_steps`、`imitation_loss`、`mixed_success`、`mixed_collision`
+和 `teacher_probability`。它们描述老师/学生混合执行的训练轨迹；学生自身的成绩见
+`student_evaluated` 的四项独立完整回合评测。撤去老师并完成 critic 预热后显示 PPO 指标：
 
 ```text
-steps=1,638,400/400,000,000 update=100 stage=C0_wait_liftoff phase=ppo stage_steps=1,638,400 sps=900 loss_pi=-0.012 loss_v=0.431 entropy=4.201 kl=0.0062 clip=0.083 grad=0.492 lr=1.19e-04 success=0.812 collision=0.031 lateness=4.7s qual=0/1,000,000
+steps=3,276,800/400,000,000 update=100 stage=C0_wait_liftoff phase=ppo stage_steps=3,276,800 sps=900 loss_pi=-0.012 loss_v=0.431 entropy=-4.170 kl=0.0062 clip=0.083 grad=0.492 lr=1.19e-04 success=0.812 collision=0.031 lateness=4.7s timeout=0.125 boundary=0.010 overdue=0.100 return=75.0 post_kl=0.0090 qual=0/1,000,000
 ```
 
 | 字段 | 意义与判断方法 |
@@ -343,14 +345,16 @@ steps=1,638,400/400,000,000 update=100 stage=C0_wait_liftoff phase=ppo stage_ste
 | `sps` | rollout 采样加 PPO 更新的综合环境步/秒；越高表示训练吞吐越高 |
 | `loss_pi` | PPO 策略损失；正负号本身不代表策略好坏，需结合成功率和 KL 判断 |
 | `loss_v` | critic 对回报预测的价值损失；突然持续增大通常表示回报尺度或训练不稳定 |
-| `entropy` | 动作分布熵；较高表示探索更多，过早接近零可能表示策略过早确定化 |
+| `entropy` | 未约束高斯动作的微分熵；低噪声时可以为负，应结合三个动作 std 判断探索量 |
 | `kl` | 更新前后策略的近似 KL；超过 `target_kl=0.025` 时会提前结束本轮 PPO epoch |
 | `clip` | 被 PPO clip 限制的样本比例；长期过高通常说明单次策略更新过大 |
 | `grad` | 梯度裁剪前的总范数；训练实际使用 `max_grad_norm=0.5` 限幅 |
 | `lr` | 当前学习率；默认从 `1.2e-4` 线性衰减到 `1.2e-5` |
 | `success` | 最近最多 200 个已结束 episode 的平均任务完成率，也是课程晋级指标 |
 | `collision` | 最近最多 200 个 episode 中发生过碰撞的比例 |
-| `lateness` | 最近最多 200 个 episode 的平均累计迟到秒数 |
+| `lateness` | 已送达任务的平均累计迟到秒数；未送达也可能为 0，必须同时检查 overdue 和 timeout |
+| `timeout` / `boundary` / `overdue` | 超时、越界的 episode 比例，以及平均任务逾期比例 |
+| `return` / `post_kl` | episode 未折扣回报，以及本次所有更新结束后的整批近似 KL |
 | `qual` | 晋级指标连续达标的环境步/本级要求保持的环境步；跌破阈值立即回到 0 |
 
 其他事件输出：`checkpoint_saved` 表示已写入断点；`refreshed_maps` 表示按当前课程重新随机生成
@@ -360,17 +364,34 @@ steps=1,638,400/400,000,000 update=100 stage=C0_wait_liftoff phase=ppo stage_ste
 训练后用一组独立 seed 做确定性验收（不从策略分布采样）：
 
 ```powershell
-.\.venv\Scripts\dronesim-evaluate.exe artifacts\training\cloud-brain-20m\checkpoints\final.pt --stage 10 --episodes 128 --num-envs 16 --device cuda:0
+.\.venv\Scripts\dronesim-evaluate.exe artifacts\training\cloud-brain-20m-v2\checkpoints\final.pt --stage 10 --episodes 128 --num-envs 16 --device cuda:0
 ```
 
 评估输出平均 return、任务成功率、发生过碰撞的 episode 比例和平均迟到秒数；省略 `--stage`
-时使用断点保存的课程级别。
+时使用断点保存的课程级别。追加 `--stochastic` 评估实际采样动作；输出还包括超时、越界、
+高度违规和任务逾期比例。程序会等每批所有场景结束后再换下一批独立 seed，避免短回合失败
+被重复采样而挤掉耗时较长的成功回合。
+
+### 旧实验迁移到修复后的训练流程
+
+新实验默认写入 `artifacts/training/cloud-brain-20m-v2`，与旧日志分开。可以从零训练，也可以
+复用旧示范权重；在已安装本项目的 Python 环境中执行：
+
+```bash
+python examples/train_cloud_brain.py --config configs/train_20m.yaml --device cuda:0 --warm-start artifacts/training/cloud-brain-20m/checkpoints/teacher-final.pt
+```
+
+`--warm-start` 只复用策略和共享骨干，重新初始化 critic、优化器、探索噪声、步数和学生验收。
+旧版 checkpoint 不再直接 `--resume`，避免跳过新验收流程；新版 checkpoint 使用 `--resume`
+继续，会保存并恢复教师验收状态、实际自主步数、地图刷新进度和剩余 critic 预热更新数。
+`checkpoints/best-student.pt` 按训练/独立场景、确定性/采样四项成功率中的最低值择优保存。
+短程运行只用于验证流程，完整训练效果仍需独立场景验收。
 
 在编辑器场景上进行数值评测和可视化评测：
 
 ```powershell
-.\.venv\Scripts\dronesim-evaluate.exe artifacts\training\cloud-brain-20m\checkpoints\final.pt --scenario artifacts\maps\manual-map.scenario.json --episodes 1 --num-envs 1 --device cuda:0
-.\.venv\Scripts\dronesim-policy-view.exe artifacts\training\cloud-brain-20m\checkpoints\final.pt artifacts\maps\manual-map.scenario.json --device cuda:0
+.\.venv\Scripts\dronesim-evaluate.exe artifacts\training\cloud-brain-20m-v2\checkpoints\final.pt --scenario artifacts\maps\manual-map.scenario.json --episodes 1 --num-envs 1 --device cuda:0
+.\.venv\Scripts\dronesim-policy-view.exe artifacts\training\cloud-brain-20m-v2\checkpoints\final.pt artifacts\maps\manual-map.scenario.json --device cuda:0
 ```
 
 第二条命令会打开训练策略控制下的地图窗口，可暂停、单步、倍速、点选无人机并录制轨迹。
@@ -444,9 +465,13 @@ Transformer 没有加入无人机编号位置编码，因此交换无人机排�
 
 PPO 对每架有效无人机计算裁剪概率比，再用同一个集中式 GAE advantage 训练共享策略；这样在
 机队规模从 1 增至 64 时不会因把 64 架飞机的 log-prob 相加而造成概率比指数爆炸。value 是
-每个环境一个集中式标量。默认 `rollout=256`、64 env（每次更新 16,384 环境步）、4 epochs、
-`γ=0.995`、`λ=0.95`、clip/value-clip=0.2、entropy=0.01、max-grad-norm=0.5、target-KL=0.025。
+每个环境一个集中式标量。默认 `rollout=512`、64 env（每次更新 32,768 环境步）、4 epochs、
+`γ=0.9995`、`λ=0.98`、clip/value-clip=0.2、entropy=0.001、max-grad-norm=0.5、target-KL=0.025。
 学习率从 `1.2e-4` 线性降至 `1.2e-5`，训练 reward 统一乘 `0.01` 以改善 critic 数值尺度。
+动作 raw 高斯的初始 std 为 `[0.06, 0.06, 0.06]`，上限分别为 `[0.15, 0.12, 0.10]`。
+每一级自主训练最初 1M 环境步的学习率倍率从 0.25 渐增到 1；有教师的级别还保留从 0.5
+渐减到 0 的模仿约束，标签来自当前学生实际访问的状态。KL 超阈值时停止后续梯度更新，
+`post_update_kl` 额外测量整批更新后的偏移；它仍是监控值，不是逐步 KL 硬约束。
 
 ### 奖励函数
 
@@ -455,31 +480,37 @@ PPO 对每架有效无人机计算裁剪概率比，再用同一个集中式 GAE
 ```text
 w_priority = 1 + 0.25 * max(priority - 1, 0)
 
-r_raw = 0.1 * Σ(w_priority * 本步到目标距离减少量)
+navigation_cost = 水平目标距离 + 0.5 * abs(高度 - 目标高度剖面)
+目标高度剖面 = 目标起降点高度 + min(水平目标距离 * 0.25, 30m)
+
+r_raw = 0.1 * Σ(w_priority * 本步 navigation_cost 减少量)
       + 100 * Σ(w_priority * 本步完成任务)
       + 0.05 * Σ(首次进入的新探索网格)
       - 1000 * I(发生碰撞)
       - 300 * I(高度违规)
       - 300 * I(越界)
-      - 0.01 * dt
+      - 0.1 * dt
       - 0.02 * Σ(本步能耗)
       - 0.05 * Σ(w_priority * 当前任务逾期秒数) * dt
       - 1.0 * Σ(w_priority * 本步送达任务的最终迟到秒数)
-      - 0.02 * Σ(max(连续静止秒数 - 2, 0)) * dt
+      - 0.02 * Σ(clamp(连续无新任务进展秒数 - 2, 0, 10)) * dt
+      - 100 * 剩余未完成任务数 * I(本回合失败终止)
 r_train = 0.01 * r_raw
 ```
 
 `dt=0.1s`。进度项鼓励接近当前运输目标，完成奖励防止只靠 shaping 徘徊；碰撞是大额终止
 惩罚。逾期有两层代价：超过 deadline 后每一步按当前逾期量积分，最终送达再按总迟到秒数
 扣分，所以晚 30 秒一定比晚 10 秒更差。任务在 `generation_time` 前不可执行，云脑还必须学习
-任务出现后的调度、起飞时机和多机协调。奖励系数在 `configs/default.yaml`，训练尺度在
-`configs/train_20m.yaml`，两者分开便于调 reward 而不破坏环境 KPI。
+任务出现后的调度、起飞时机和多机协调。奖励默认值由 `src/dronesim/sim/config.py` 中的
+`RewardConfig` 提供；`configs/default.yaml` 是对应配置示例，不会被训练器自动加载。
+训练折扣、探索和 reward_scale 在 `configs/train_20m.yaml` 配置。
 
 探索网格是每架无人机独立的 16×16 粗网格，同一格每回合只奖励一次，因此来回抖动不能刷分。
-任务生成后，如果连续 2 秒既没有获得至少 0.02m 的目标进度、没有进入新网格、也没有产生
-至少 0.02m 的有效垂直位移，就会产生随停滞时间线性增大的惩罚；恢复有效活动后计时清零。
-任务尚未生成时允许云脑在地面等待，不施加停滞惩罚。这保证长期“等死”的累计收益低于安全
-探索，同时同一格内来回抖动也不能逃避惩罚，进度、能耗和碰撞项则约束无目的高速乱飞。
+任务生成后，只有 navigation_cost 比本任务历史最佳值进一步降低至少 0.02m，才重置停滞计时；
+小幅连续进展会累计到门槛。正常起飞、接近目标和降落都能降低该代价，原地反复上下摆动不能
+反复刷新历史最佳值。惩罚在 2 秒宽限后增长，最多按 10 秒超额时间计费；下一任务会重置
+进展基准。任务尚未生成时不施加停滞惩罚。超时、碰撞、越界、高度违规等失败终止统一增加
+未完成任务代价，已结束环境重复 step 不再计费。奖励设计仍需配合独立评测验证收敛。
 
 优先级 1 的权重为 1.0，优先级 2 为 1.25，优先级 3 为 1.5；高优先级任务更值得尽快推进和
 完成，同时高优先级任务逾期也会受到更大的惩罚。该权重通过 `priority_weight` 配置。
@@ -491,26 +522,24 @@ r_train = 0.01 * r_raw
 
 ### 课程设置
 
-课程故意拆成 11 个小台阶，并在**每次自主 PPO 更新后实时考核**；默认 64 env × 256 rollout，
-即约每 16,384 环境步检查一次。先经过 `min_env_steps` 热身，再至少收集
+课程故意拆成 11 个小台阶，并在**每次自主 PPO 更新后实时考核**；默认 64 env × 512 rollout，
+即约每 32,768 环境步检查一次。先经过 `min_env_steps` 热身，再至少收集
 `min(50, num_envs)` 个已结束 episode。最近最多 200 个 episode 的平均任务完成率达到阈值时，
 开始累计 `promotion_hold_steps`；只要任何一次检查跌破阈值，连续计数立即清零。只有连续达标
 步数满足要求才晋级并换成下一级随机地图，因此偶然一次高成功率不会误触发晋级。
 
-C0 新增教师示范阶段：前 `teacher_env_steps=1,000,000` 环境步由现有
-`RuleBasedController` 在随机的两点、单机、无障碍地图上完成起飞、巡航、减速和降落。
-模型仅通过行为克隆拟合老师在各状态给出的三维动作；此时不用老师产生的轨迹计算 PPO
-概率比或价值目标。航向使用周期角度误差，水平/垂直速度使用归一化平方误差。
-`teacher_update_epochs=1` 控制每批示范学习次数。默认 64 环境 × 256 rollout，
-因此示范期在首次达到或超过 1M 环境步的更新后结束，实际约为 1,015,808 步。
+C0 的 `teacher_env_steps=1,000,000` 是最低示范预算。老师执行概率在此期间从 1 渐降到 0.2，
+其余动作由学生采样；每一个访问状态都查询 `RuleBasedController` 提供纠正标签，进行行为
+克隆。地图每 65,536 环境步刷新，扩展示范覆盖。混合轨迹仅用于监督动作和拟合 critic head，
+不会进入 PPO 概率比损失；critic 训练会 detach 共享表征，避免破坏策略。
 
-切换时保存 `checkpoints/teacher-final.pt`，输出 `teacher_removed`，重置当前回合和近期
-统计。随后老师完全退出，动作均由模型产生，开始标准 PPO；C0 的 5M 热身步从自主阶段开始
-计算，教师成功率不会帮助模型晋级。C0 仍须在自主评测中连续 1M 步达到 97% 成功率才进入
-C1。重启后使用同一配置和断点可继续相应阶段；如果修改了 `teacher_env_steps`，应当开始
-新的实验。旧断点若已经超过教师阶段，不会自动回头补做示范；要体验新 C0 流程需从零训练。
-行为克隆能提供基础动作示范，但不保证结束示范时模型已经收敛，应以自主阶段的
-`success`、`collision` 和独立评测判断效果。
+达到最低预算后，每约 100k 步在当前训练场景和独立保留场景上各测试确定性、采样两种学生
+策略（每组最多 64 个完整 episode）。四项成功率均达到本级阈值才保存 `teacher-final.pt`
+并撤去教师；未达标就继续示范与纠正，直到通过验收或耗尽全局预算。评估不修改训练环境或
+训练随机数状态。撤去教师后，先用 8 个学生 rollout 单独预热 critic head，再开始 PPO。
+自主阶段动作全部由学生执行，过渡期仍有渐退的教师监督损失。每约 250k 步再做一次独立
+学生评测并择优保存 checkpoint。C0 的 5M 热身步按实际自主采样步数计算，教师或混合执行
+成功率不会帮助晋级；随后仍须连续 1M 步达到 97% 成功率才进入 C1。
 
 默认配置的 `max_env_steps` 全部为 0，表示**不按固定课程预算强制晋级**。某一级学不会时会继续
 留在该级，直到达到质量门槛或耗尽全局 400M steps。若实验需要防卡死，可为某一级设置正数
@@ -519,7 +548,7 @@ C1。重启后使用同一配置和断点可继续相应阶段；如果修改了
 
 | 级别 | 地图/无人机 | 建筑/禁飞区 | 任务流 | deadline/段 | 成功阈值 | 热身 steps | 连续达标 steps |
 |---|---|---|---|---:|---:|---:|---:|
-| C0 | 120m / 1 | 0 / 0 | 1 个；1M 教师示范后自主起降 | 120s | 97% | 自主 5M | 1M |
+| C0 | 120m / 1 | 0 / 0 | 1 个；至少 1M 示范、学生达标后自主起降 | 120s | 97% | 自主 5M | 1M |
 | C1 | 180m / 1 | 3 / 0 | 2 个；开阔单机 | 180s | 96% | 8M | 1M |
 | C2 | 250m / 2 | 8 / 0 | 每机 2 个 | 220s | 94% | 10M | 1.5M |
 | C3 | 350m / 4 | 15 / 0 | 每机 2 个 | 260s | 92% | 15M | 1.5M |
