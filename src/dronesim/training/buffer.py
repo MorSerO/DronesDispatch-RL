@@ -18,6 +18,22 @@ class RolloutBatch:
     advantages: Tensor
     returns: Tensor
     teacher_actions: Tensor | None = None
+    short_returns: Tensor | None = None
+    short_valid: Tensor | None = None
+
+
+def short_targets(rewards: Tensor, dones: Tensor, horizon: int) -> tuple[Tensor, Tensor]:
+    """Sum the next H rewards, cutting at termination and ignoring incomplete tails."""
+    if not 1 <= horizon <= rewards.shape[0]:
+        raise ValueError("short horizon must be within the rollout")
+    steps, batch = rewards.shape
+    time = torch.arange(steps, device=rewards.device)[:, None].expand(-1, batch)
+    ends = torch.where(dones, time + 1, steps + 1)
+    first_end = ends.flip(0).cummin(0).values.flip(0)
+    stop = torch.minimum(time + horizon, first_end)
+    prefix = torch.cat((rewards.new_zeros(1, batch), rewards.cumsum(0)))
+    targets = prefix.gather(0, stop.clamp_max(steps)) - prefix[:-1]
+    return targets, stop <= steps
 
 
 class RolloutBuffer:
@@ -60,6 +76,8 @@ class RolloutBuffer:
         self.values = torch.empty_like(self.rewards)
         self.advantages = torch.empty_like(self.rewards)
         self.returns = torch.empty_like(self.rewards)
+        self.short_returns: Tensor | None = None
+        self.short_valid: Tensor | None = None
         self.position = 0
 
     def add(
@@ -90,7 +108,9 @@ class RolloutBuffer:
             raise ValueError("teacher labels must cover the entire rollout")
         self.position += 1
 
-    def compute_gae(self, last_value: Tensor, gamma: float, gae_lambda: float) -> None:
+    def compute_gae(
+        self, last_value: Tensor, gamma: float, gae_lambda: float, auxiliary_horizon: int = 0
+    ) -> None:
         if self.position != self.rollout_steps:
             raise RuntimeError("cannot compute GAE before rollout buffer is full")
         last_advantage = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
@@ -101,6 +121,10 @@ class RolloutBuffer:
             last_advantage = delta + gamma * gae_lambda * next_nonterminal * last_advantage
             self.advantages[step] = last_advantage
         self.returns.copy_(self.advantages + self.values)
+        if auxiliary_horizon:
+            self.short_returns, self.short_valid = short_targets(
+                self.rewards, self.dones, auxiliary_horizon
+            )
 
     def minibatches(self, minibatch_size: int) -> Iterator[RolloutBatch]:
         total_samples = self.rollout_steps * self.num_envs
@@ -125,6 +149,13 @@ class RolloutBuffer:
                 old_values=flat_values[indices],
                 advantages=flat_advantages[indices],
                 returns=flat_returns[indices],
+                short_returns=(
+                    self.short_returns.flatten()[indices]
+                    if self.short_returns is not None else None
+                ),
+                short_valid=(
+                    self.short_valid.flatten()[indices] if self.short_valid is not None else None
+                ),
                 teacher_actions=(
                     self.teacher_actions.flatten(0, 1)[indices]
                     if self.has_teacher_actions else None
@@ -133,6 +164,7 @@ class RolloutBuffer:
 
     def clear(self) -> None:
         self.position = 0
+        self.short_returns = self.short_valid = None
         self.has_teacher_actions = False
 
 

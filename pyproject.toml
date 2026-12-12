@@ -28,6 +28,7 @@ dronesim-replay = "dronesim.cli:replay_main"
 dronesim-train = "dronesim.cli:train_main"
 dronesim-benchmark-training = "dronesim.cli:benchmark_training_main"
 dronesim-evaluate = "dronesim.cli:evaluate_main"
+dronesim-behavior = "dronesim.cli:behavior_main"
 dronesim-policy-view = "dronesim.cli:policy_view_main"
 
 [tool.setuptools.packages.find]

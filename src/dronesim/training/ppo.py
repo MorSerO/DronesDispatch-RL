@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from dronesim.training.buffer import RolloutBuffer, TeacherBuffer
+from dronesim.training.buffer import RolloutBatch, RolloutBuffer, TeacherBuffer
 from dronesim.training.config import PPOConfig
 from dronesim.training.model import CloudBrainActorCritic
 
@@ -23,6 +23,16 @@ class PPOUpdateMetrics:
     post_update_kl: float = 0.0
     optimizer_steps: int = 0
     imitation_loss: float = 0.0
+    short_value_loss: float = 0.0
+
+
+def short_value_loss(values: torch.Tensor, batch: RolloutBatch) -> torch.Tensor:
+    if values.shape[-1] == 1:
+        return values.new_zeros(())
+    if batch.short_returns is None or batch.short_valid is None:
+        raise ValueError("missing finite-horizon targets")
+    error = values[:, 1].float() - batch.short_returns
+    return 0.5 * (error.square() * batch.short_valid).sum() / batch.short_valid.sum().clamp_min(1)
 
 
 class PPOOptimizer:
@@ -80,14 +90,18 @@ class PPOOptimizer:
         if buffer.position != buffer.rollout_steps:
             raise ValueError("critic pretraining requires a complete rollout")
         self.model.eval()
-        losses, gradients = [], []
+        losses, gradients, short_losses = [], [], []
         for _epoch in range(self.config.critic_pretrain_epochs):
             for batch in buffer.minibatches(minibatch_size):
                 with torch.autocast(
                     self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled
                 ):
-                    _, value = self.model(batch.observation, detach_value_features=True)
-                    loss = 0.5 * (value.float() - batch.returns).square().mean()
+                    _, values = self.model.forward_values(
+                        batch.observation, detach_value_features=True
+                    )
+                    short_loss = short_value_loss(values, batch)
+                    primary = 0.5 * (values[:, 0].float() - batch.returns).square().mean()
+                    loss = primary + self.config.auxiliary_coefficient * short_loss
                 self.optimizer.zero_grad(set_to_none=True)
                 self.scaler.scale(loss).backward()
                 self.scaler.unscale_(self.optimizer)
@@ -96,12 +110,13 @@ class PPOOptimizer:
                 )
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
-                losses.append(float(loss.detach()))
+                losses.append(float(primary.detach()))
+                short_losses.append(float(short_loss.detach()))
                 gradients.append(float(gradient))
         return PPOUpdateMetrics(
             0.0, sum(losses) / len(losses), 0.0, 0.0, 0.0,
             sum(gradients) / len(gradients), self.config.critic_pretrain_epochs,
-            optimizer_steps=len(losses),
+            optimizer_steps=len(losses), short_value_loss=sum(short_losses) / len(short_losses),
         )
 
     def update(
@@ -118,6 +133,7 @@ class PPOOptimizer:
         totals = {
             "policy": 0.0,
             "value": 0.0,
+            "short": 0.0,
             "entropy": 0.0,
             "kl": 0.0,
             "clip": 0.0,
@@ -143,7 +159,9 @@ class PPOOptimizer:
                     dtype=self.amp_dtype,
                     enabled=self.amp_enabled,
                 ):
-                    mean, new_value = self.model(batch.observation)
+                    mean, values = self.model.forward_values(batch.observation)
+                    new_value = values[:, 0]
+                    short_loss = short_value_loss(values, batch)
                     distribution = self.model.distribution(mean)
                     new_log_probability = distribution.log_prob(batch.raw_actions).sum(-1)
                     entropy = distribution.entropy().sum(-1)
@@ -183,6 +201,7 @@ class PPOOptimizer:
                     loss = (
                         policy_loss
                         + config.value_loss_coefficient * value_loss
+                        + config.auxiliary_coefficient * short_loss
                         - config.entropy_coefficient * entropy_mean
                         + imitation_coefficient * imitation_loss
                     )
@@ -205,6 +224,7 @@ class PPOOptimizer:
                     ).sum() / active_count
                 totals["policy"] += float(policy_loss.detach())
                 totals["value"] += float(value_loss.detach())
+                totals["short"] += float(short_loss.detach())
                 totals["entropy"] += float(entropy_mean.detach())
                 totals["kl"] += float(approximate_kl.detach())
                 totals["clip"] += float(clip_fraction.detach())
@@ -226,6 +246,7 @@ class PPOOptimizer:
             post_update_kl=self.rollout_kl(buffer, minibatch_size),
             optimizer_steps=updates,
             imitation_loss=totals["imitation"] / divisor,
+            short_value_loss=totals["short"] / divisor,
         )
 
     @torch.no_grad()

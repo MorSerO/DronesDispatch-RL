@@ -8,14 +8,21 @@ from collections.abc import Mapping
 import torch
 from torch import Tensor, nn
 from torch.distributions import Normal
+from torch.nn import functional as F
 
 from dronesim.rl.api import BatchedObservation
 from dronesim.training.config import ModelConfig
 
 
+class GridTokens(nn.Module):
+    def forward(self, cells: Tensor) -> Tensor:
+        return cells.flatten(2).transpose(1, 2)
+
+
 class MapEncoder(nn.Module):
-    def __init__(self, channels: int, d_model: int) -> None:
+    def __init__(self, channels: int, d_model: int, grid: int = 1) -> None:
         super().__init__()
+        self.grid = grid
         self.network = nn.Sequential(
             nn.Conv2d(channels, 64, kernel_size=3, stride=2, padding=1),
             nn.GELU(),
@@ -25,13 +32,48 @@ class MapEncoder(nn.Module):
             nn.GELU(),
             nn.Conv2d(256, 256, kernel_size=3, stride=1, padding=1),
             nn.GELU(),
-            nn.AdaptiveAvgPool2d(1),
-            nn.Flatten(),
+            nn.AdaptiveAvgPool2d(grid),
+            GridTokens(),
             nn.Linear(256, d_model),
         )
 
+        if grid > 1:
+            centers = (torch.arange(grid) + 0.5) / grid
+            y, x = torch.meshgrid(centers, centers, indexing="ij")
+            self.register_buffer("xy", torch.stack((x, y), -1).reshape(-1, 2))
+            self.position = nn.Linear(2, d_model)
+
     def forward(self, map_features: Tensor) -> Tensor:
-        return self.network(map_features)
+        # Preserve checkpoint keys of the pooled baseline while projecting each cell.
+        cells = self.network(map_features)
+        return cells if self.grid == 1 else cells + self.position(self.xy)
+
+
+class FleetAttention(nn.Module):
+    """Per-head additive bias for each (query drone, key drone) pair."""
+
+    def __init__(self, width: int, heads: int) -> None:
+        super().__init__()
+        self.heads = heads
+        self.norm = nn.LayerNorm(width)
+        self.qkv = nn.Linear(width, 3 * width)
+        self.bias = nn.Sequential(nn.Linear(8, 16), nn.GELU(), nn.Linear(16, heads))
+        self.out = nn.Linear(width, width)
+
+    def forward(self, tokens: Tensor, states: Tensor, mask: Tensor) -> Tensor:
+        batch, count, width = tokens.shape
+        # Normalized xyz, velocity, and remaining deadline (feature 20).
+        features = torch.cat((states[..., :6], states[..., 20:21]), dim=-1)
+        delta = features[:, None, :, :] - features[:, :, None, :]
+        distance = torch.linalg.vector_norm(delta[..., :3], dim=-1, keepdim=True)
+        bias = self.bias(torch.cat((delta, distance), -1)).permute(0, 3, 1, 2)
+        bias = bias.masked_fill(~mask[:, None, None, :], float("-inf"))
+        # Avoid fully masked softmax rows for empty fleets on older PyTorch.
+        bias = torch.where(mask[:, None, :, None], bias, 0.0)
+        qkv = self.qkv(self.norm(tokens)).view(batch, count, 3, self.heads, width // self.heads)
+        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind()
+        message = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
+        return tokens + self.out(message.transpose(1, 2).reshape(batch, count, width))
 
 
 class CloudBrainActorCritic(nn.Module):
@@ -41,7 +83,14 @@ class CloudBrainActorCritic(nn.Module):
         super().__init__()
         self.config = config or ModelConfig()
         model = self.config
-        self.map_encoder = MapEncoder(model.map_channels, model.d_model)
+        self.map_encoder = MapEncoder(model.map_channels, model.d_model, model.map_token_grid)
+        if model.map_token_grid > 1:
+            self.cross_attention = nn.MultiheadAttention(
+                model.d_model, model.num_heads, batch_first=True
+            )
+            self.query_norm = nn.LayerNorm(model.d_model)
+        if model.relation_attention:
+            self.fleet_attention = FleetAttention(model.d_model, model.num_heads)
         self.drone_encoder = nn.Sequential(
             nn.Linear(model.drone_state_size, model.d_model),
             nn.GELU(),
@@ -70,7 +119,7 @@ class CloudBrainActorCritic(nn.Module):
         self.value_head = nn.Sequential(
             nn.Linear(model.d_model, model.head_hidden_size),
             nn.GELU(),
-            nn.Linear(model.head_hidden_size, 1),
+            nn.Linear(model.head_hidden_size, 2 if model.auxiliary_horizon else 1),
         )
         self.log_std = nn.Parameter(torch.tensor(model.initial_action_std).log())
         self._initialize()
@@ -79,17 +128,33 @@ class CloudBrainActorCritic(nn.Module):
         self, observation: Mapping[str, Tensor] | BatchedObservation,
         *, detach_value_features: bool = False,
     ) -> tuple[Tensor, Tensor]:
-        map_token = self.map_encoder(observation["map_feat"]).unsqueeze(1)
-        map_token = map_token + self.map_type_embedding
-        drone_tokens = self.drone_encoder(observation["drones"])
-        drone_tokens = drone_tokens + self.drone_type_embedding
+        mean, values = self.forward_values(observation, detach_value_features=detach_value_features)
+        return mean, values[:, 0]
+
+    def forward_values(
+        self, observation: Mapping[str, Tensor] | BatchedObservation,
+        *, detach_value_features: bool = False,
+    ) -> tuple[Tensor, Tensor]:
+        """Return all critic predictions for training, primary value first."""
+        cells = self.map_encoder(observation["map_feat"])
+        map_token = cells.mean(dim=1, keepdim=True) + self.map_type_embedding
+        mask = observation["drone_mask"]
+        states = observation["drones"].masked_fill(~mask.unsqueeze(-1), 0.0)
+        drone_tokens = self.drone_encoder(states) + self.drone_type_embedding
+        if self.config.map_token_grid > 1:
+            context, _ = self.cross_attention(
+                self.query_norm(drone_tokens), cells, cells, need_weights=False
+            )
+            drone_tokens = drone_tokens + context
+        if self.config.relation_attention:
+            drone_tokens = self.fleet_attention(drone_tokens, states, mask)
         tokens = torch.cat((map_token, drone_tokens), dim=1)
         map_mask = torch.zeros((tokens.shape[0], 1), dtype=torch.bool, device=tokens.device)
         padding_mask = torch.cat((map_mask, ~observation["drone_mask"]), dim=1)
         encoded = self.output_norm(self.transformer(tokens, src_key_padding_mask=padding_mask))
         action_mean = self.policy_head(encoded[:, 1:])
         value_features = encoded[:, 0].detach() if detach_value_features else encoded[:, 0]
-        value = self.value_head(value_features).squeeze(-1)
+        value = self.value_head(value_features)
         action_mean = torch.where(
             observation["drone_mask"].unsqueeze(-1),
             action_mean,

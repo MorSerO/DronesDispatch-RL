@@ -13,6 +13,9 @@ from dronesim.training.config import TrainingConfig
 from dronesim.training.curriculum import build_curriculum_env
 from dronesim.training.model import CloudBrainActorCritic
 
+# Separate from the C0 student gate (1_000_042) and the training map stream.
+TEST_SEED = 5_000_043
+
 
 @dataclass(frozen=True, slots=True)
 class EvaluationResult:
@@ -26,6 +29,11 @@ class EvaluationResult:
     boundary_violation_rate: float = 0.0
     altitude_violation_rate: float = 0.0
     deadline_miss_rate: float = 0.0
+    on_time_rate: float = 0.0
+    no_fly_violation_rate: float = 0.0
+    separation_violation_rate: float = 0.0
+    energy_depletion_rate: float = 0.0
+    safe_on_time_fleet_rate: float = 0.0
 
 
 def evaluate_checkpoint(
@@ -36,7 +44,7 @@ def evaluate_checkpoint(
     episodes: int = 128,
     num_envs: int = 16,
     device: str | None = None,
-    seed: int = 1_000_042,
+    seed: int = TEST_SEED,
     scenario_path: str | Path | None = None,
     episode_seconds: float | None = None,
     deterministic: bool = True,
@@ -76,7 +84,7 @@ def evaluate_checkpoint(
     success_rates: list[float] = []
     collisions: list[float] = []
     lateness: list[float] = []
-    failures = {key: [] for key in ("timeout", "boundary", "altitude", "deadline")}
+    rates_by_episode: dict[str, list[float]] = {}
     amp_enabled = config.ppo.mixed_precision and resolved_device.type == "cuda"
     amp_dtype = torch.bfloat16 if config.ppo.amp_dtype == "bfloat16" else torch.float16
 
@@ -104,7 +112,22 @@ def evaluate_checkpoint(
                     (metrics["collision_count"][indices] > 0).float().detach().cpu().tolist()
                 )
                 lateness.extend(metrics["total_lateness"][indices].detach().cpu().tolist())
+                total = metrics["total_tasks"]
+                on_time = metrics["completed_tasks"] - metrics["late_delivery_count"]
+                violations = (
+                    metrics["collision_count"] + metrics["boundary_violation_count"]
+                    + metrics["altitude_violation_count"] + metrics["no_fly_violation_count"]
+                    + metrics["separation_violation_steps"]
+                )
+                depleted = info["events"]["energy_depleted"].any(dim=1)
                 rates = {
+                    "on_time": on_time / total.clamp_min(1),
+                    "no_fly": (metrics["no_fly_violation_count"] > 0).float(),
+                    "separation": (metrics["separation_violation_steps"] > 0).float(),
+                    "depleted": depleted.float(),
+                    "safe": (
+                        (total > 0) & (on_time == total) & (violations == 0) & ~depleted
+                    ).float(),
                     "timeout": info["events"]["timeout"].float(),
                     "boundary": (metrics["boundary_violation_count"] > 0).float(),
                     "altitude": (metrics["altitude_violation_count"] > 0).float(),
@@ -113,7 +136,7 @@ def evaluate_checkpoint(
                     ),
                 }
                 for key, value in rates.items():
-                    failures[key].extend(value[indices].detach().cpu().tolist())
+                    rates_by_episode.setdefault(key, []).extend(value[indices].cpu().tolist())
             observation = next_observation
             if done.all().item() and len(episode_returns) < episodes:
                 # Complete every environment in a wave before moving on. Resetting
@@ -139,10 +162,15 @@ def evaluate_checkpoint(
         mean_success_rate=_mean(success_rates),
         collision_rate=_mean(collisions),
         mean_lateness_seconds=_mean(lateness),
-        timeout_rate=_mean(failures["timeout"]),
-        boundary_violation_rate=_mean(failures["boundary"]),
-        altitude_violation_rate=_mean(failures["altitude"]),
-        deadline_miss_rate=_mean(failures["deadline"]),
+        timeout_rate=_mean(rates_by_episode["timeout"]),
+        boundary_violation_rate=_mean(rates_by_episode["boundary"]),
+        altitude_violation_rate=_mean(rates_by_episode["altitude"]),
+        deadline_miss_rate=_mean(rates_by_episode["deadline"]),
+        on_time_rate=_mean(rates_by_episode["on_time"]),
+        no_fly_violation_rate=_mean(rates_by_episode["no_fly"]),
+        separation_violation_rate=_mean(rates_by_episode["separation"]),
+        energy_depletion_rate=_mean(rates_by_episode["depleted"]),
+        safe_on_time_fleet_rate=_mean(rates_by_episode["safe"]),
     )
 
 

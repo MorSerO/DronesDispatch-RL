@@ -111,6 +111,10 @@ class TensorDroneEnv:
         self.altitude_violation_count = torch.zeros_like(self.completed_tasks)
         self.boundary_violation_count = torch.zeros_like(self.completed_tasks)
         self.no_fly_violation_count = torch.zeros_like(self.completed_tasks)
+        self.separation_violation_steps = torch.zeros_like(self.completed_tasks)
+        self.task_slots = torch.arange(
+            self.scenario_batch.max_tasks_per_drone, device=self.device
+        )
         self.deadline_miss_count = torch.zeros_like(self.completed_tasks)
         self.late_delivery_count = torch.zeros_like(self.completed_tasks)
         self.distance_travelled = torch.zeros(self.num_envs, dtype=dtype, device=self.device)
@@ -329,6 +333,17 @@ class TensorDroneEnv:
             & live_drone
         )
         delivery_time = self.elapsed_time[:, None] + self.dt
+        # Include already released tasks waiting behind the current leg. Count a
+        # late touchdown before advancing task_index, never again after reset/done.
+        expired = (
+            (self.task_slots >= self.task_index.unsqueeze(-1))
+            & (self.task_slots < self.scenario_batch.task_count.unsqueeze(-1))
+            & (delivery_time.unsqueeze(-1) > self.scenario_batch.task_deadline)
+            & live_drone.unsqueeze(-1)
+            & ~self.deadline_reported
+        )
+        self.deadline_reported |= expired
+        deadline_missed = expired.any(dim=2)
         task_lateness = torch.where(
             touchdown,
             (delivery_time - deadline_before).clamp_min(0.0),
@@ -388,27 +403,14 @@ class TensorDroneEnv:
 
         self.elapsed_time = self.elapsed_time + live_env.to(self.elapsed_time.dtype) * self.dt
         self.step_count = self.step_count + live_env.to(torch.long)
-        deadline_already_reported = torch.gather(
-            self.deadline_reported, 2, current_task_slot.unsqueeze(-1)
-        ).squeeze(-1)
-        deadline_missed = (
-            task_generated
-            & (delivery_time > deadline_before)
-            & ~deadline_already_reported
-            & live_drone
-        )
-        self.deadline_reported.scatter_(
-            2,
-            current_task_slot.unsqueeze(-1),
-            deadline_missed.unsqueeze(-1) | deadline_already_reported.unsqueeze(-1),
-        )
 
         self.completed_tasks += touchdown.sum(dim=1)
         self.collision_count += collision.sum(dim=1)
         self.altitude_violation_count += safety_events.altitude_violation.sum(dim=1)
         self.boundary_violation_count += safety_events.boundary_violation.sum(dim=1)
         self.no_fly_violation_count += safety_events.no_fly_violation.sum(dim=1)
-        self.deadline_miss_count += deadline_missed.sum(dim=1)
+        self.deadline_miss_count += expired.sum(dim=(1, 2))
+        self.separation_violation_steps += safety_events.separation_violation.any(dim=1)
         self.late_delivery_count += (task_lateness > 0.0).sum(dim=1)
         self.distance_travelled += (distance_moved * live_drone).sum(dim=1)
         self.energy_consumed += energy_delta.sum(dim=1)
@@ -555,6 +557,7 @@ class TensorDroneEnv:
             "done",
             "completed_tasks",
             "collision_count",
+            "separation_violation_steps",
             "altitude_violation_count",
             "boundary_violation_count",
             "no_fly_violation_count",
@@ -582,6 +585,7 @@ class TensorDroneEnv:
             "success_rate": self.completed_tasks / total_tasks.clamp_min(1),
             "throughput_per_hour": self.completed_tasks / elapsed * 3600.0,
             "collision_count": self.collision_count,
+            "separation_violation_steps": self.separation_violation_steps,
             "altitude_violation_count": self.altitude_violation_count,
             "boundary_violation_count": self.boundary_violation_count,
             "no_fly_violation_count": self.no_fly_violation_count,

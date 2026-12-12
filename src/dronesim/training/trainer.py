@@ -353,7 +353,8 @@ class PPOTrainer:
         ):
             _, last_value = self.model(self.observation)
         self.buffer.compute_gae(
-            last_value.float(), self.config.ppo.gamma, self.config.ppo.gae_lambda
+            last_value.float(), self.config.ppo.gamma, self.config.ppo.gae_lambda,
+            self.config.model.auxiliary_horizon,
         )
 
     def _reset_episode_tracking(self) -> None:
@@ -444,6 +445,7 @@ class PPOTrainer:
             "teacher_loss": teacher_loss,
             "policy_loss": metrics.policy_loss if metrics else None,
             "value_loss": metrics.value_loss if metrics else None,
+            "short_value_loss": metrics.short_value_loss if metrics else None,
             "entropy": metrics.entropy if metrics else None,
             "approximate_kl": metrics.approximate_kl if metrics else None,
             "clip_fraction": metrics.clip_fraction if metrics else None,

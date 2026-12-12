@@ -234,7 +234,7 @@ def benchmark_training_main() -> None:
 
 def evaluate_main() -> None:
     from dronesim.training.config import load_training_config
-    from dronesim.training.evaluate import evaluate_checkpoint
+    from dronesim.training.evaluate import TEST_SEED, evaluate_checkpoint
 
     parser = argparse.ArgumentParser(description="Evaluate a cloud-brain checkpoint")
     parser.add_argument("checkpoint", type=Path)
@@ -245,7 +245,7 @@ def evaluate_main() -> None:
     parser.add_argument("--episode-seconds", type=float)
     parser.add_argument("--episodes", type=int, default=128)
     parser.add_argument("--num-envs", type=int, default=16)
-    parser.add_argument("--seed", type=int, default=1_000_042)
+    parser.add_argument("--seed", type=int, default=TEST_SEED)
     parser.add_argument("--stochastic", action="store_true", help="evaluate sampled policy actions")
     arguments = parser.parse_args()
     result = evaluate_checkpoint(
@@ -283,3 +283,36 @@ def policy_view_main() -> None:
     env = TensorDroneEnv([load_scenario(arguments.scenario)], device=device)
     controller = CheckpointController(config, arguments.checkpoint, env.device)
     SimulationWindow(env, controller=controller, record_path=arguments.record).run()
+
+
+def behavior_main() -> None:
+    from dronesim.training.behavior import study, summarize
+    from dronesim.training.config import load_training_config
+    from dronesim.training.evaluate import _resolve_device
+    from dronesim.training.inference import CheckpointController
+
+    parser = argparse.ArgumentParser(description="Paired autonomous fleet experiments")
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--config", type=Path, default=Path("configs/train_research.yaml"))
+    parser.add_argument("--stage", type=int, default=3)
+    parser.add_argument("--fleets", type=int, nargs="+", default=[2, 4])
+    parser.add_argument("--episodes", type=int, default=16)
+    parser.add_argument("--num-envs", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=6_000_043)
+    parser.add_argument("--device")
+    parser.add_argument("--output", type=Path, default=Path("artifacts/behavior.json"))
+    args = parser.parse_args()
+    config = load_training_config(args.config)
+    if not 0 <= args.stage < len(config.curriculum):
+        parser.error("stage index out of range")
+    device = _resolve_device(args.device or config.device)
+    policy = CheckpointController(config, args.checkpoint, device)
+    stage = config.curriculum[args.stage]
+    rows = study(policy.model, stage, args.fleets, args.episodes, args.num_envs, args.seed)
+    result = {
+        "checkpoint": str(args.checkpoint), "stage": asdict(stage), "model": asdict(config.model),
+        "seed": args.seed, "fleets": args.fleets, "summary": summarize(rows), "episodes": rows,
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
+    print(json.dumps(result["summary"], indent=2))

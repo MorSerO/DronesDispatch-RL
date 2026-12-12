@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import random
+from dataclasses import replace
 
 import torch
 
@@ -50,16 +52,27 @@ def build_curriculum_env(
             rate=stage.task_rate,
             max_active=stage.max_active_tasks,
         )
-        scenarios.append(
-            generate_scenario(
-                map_data,
-                num_drones=stage.drones,
-                tasks_per_drone=stage.tasks_per_drone,
-                seed=scenario_seed,
-                name=f"{stage.name}-{scenario_seed}",
-                task_stream=stream,
-                deadline_per_leg=stage.deadline_per_leg,
-            )
+        scenario = generate_scenario(
+            map_data,
+            num_drones=stage.drones,
+            tasks_per_drone=stage.tasks_per_drone,
+            seed=scenario_seed,
+            name=f"{stage.name}-{scenario_seed}",
+            task_stream=stream,
+            deadline_per_leg=stage.deadline_per_leg,
         )
+        if stage.min_deadline_fraction < 1:
+            # One factor per chain preserves deadline order and leaves routes unchanged.
+            rng = random.Random(f"deadlines-{scenario_seed}")
+            fractions = [rng.uniform(stage.min_deadline_fraction, 1) for _ in range(stage.drones)]
+            tasks = tuple(
+                replace(
+                    t, deadline=t.generation_time
+                    + fractions[t.drone_id] * (t.deadline - t.generation_time),
+                )
+                for t in scenario.tasks
+            )
+            scenario = replace(scenario, tasks=tasks)
+        scenarios.append(scenario)
     simulator_config = SimulatorConfig(max_episode_steps=math.ceil(stage.episode_seconds / 0.1))
     return TensorDroneEnv(scenarios, config=simulator_config, device=device)

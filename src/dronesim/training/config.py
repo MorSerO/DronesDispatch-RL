@@ -1,4 +1,4 @@
-"""Configuration schema for the 20M-parameter Transformer PPO trainer."""
+"""Configuration for the Transformer PPO trainer and coordination experiments."""
 
 from __future__ import annotations
 
@@ -24,7 +24,19 @@ class ModelConfig:
     initial_action_std: tuple[float, float, float] = (0.06, 0.06, 0.06)
     maximum_action_std: tuple[float, float, float] = (0.15, 0.12, 0.10)
 
+    map_token_grid: int = 1
+    relation_attention: bool = False
+    auxiliary_horizon: int = 0
+
     def __post_init__(self) -> None:
+        if type(self.map_token_grid) is not int or self.map_token_grid not in (1, 4, 8):
+            raise ValueError("map_token_grid must be 1, 4 or 8")
+        if self.relation_attention and self.drone_state_size != 22:
+            raise ValueError("relation_attention requires the 22-feature drone schema")
+        if not isinstance(self.relation_attention, bool):
+            raise ValueError("relation_attention must be boolean")
+        if type(self.auxiliary_horizon) is not int or self.auxiliary_horizon < 0:
+            raise ValueError("auxiliary_horizon must be a nonnegative step count")
         if self.d_model % self.num_heads:
             raise ValueError("d_model must be divisible by num_heads")
         if (
@@ -81,6 +93,7 @@ class PPOConfig:
     amp_dtype: str = "bfloat16"
     checkpoint_interval_steps: int = 5_000_000
     log_interval_updates: int = 1
+    auxiliary_coefficient: float = 0.1
 
     def __post_init__(self) -> None:
         if (
@@ -100,7 +113,8 @@ class PPOConfig:
         if self.amp_dtype not in ("float16", "bfloat16"):
             raise ValueError("amp_dtype must be float16 or bfloat16")
         if (
-            self.critic_warmup_updates < 0
+            self.auxiliary_coefficient < 0
+            or self.critic_warmup_updates < 0
             or self.critic_pretrain_epochs <= 0
             or self.transition_env_steps < 0
             or not 0 < self.transition_learning_rate_scale <= 1
@@ -133,6 +147,7 @@ class CurriculumStage:
     teacher_eval_interval_steps: int = 100_000
     teacher_map_refresh_interval_steps: int = 65_536
     teacher_min_control_probability: float = 0.2
+    min_deadline_fraction: float = 1.0
 
     def __post_init__(self) -> None:
         if (
@@ -160,6 +175,8 @@ class CurriculumStage:
             raise ValueError("invalid obstacle counts or curriculum step settings")
         if self.max_env_steps and self.max_env_steps <= self.min_env_steps:
             raise ValueError("max_env_steps must exceed min_env_steps or be 0 to disable it")
+        if not 0 < self.min_deadline_fraction <= 1:
+            raise ValueError("min_deadline_fraction must be in (0, 1]")
         if not 0.0 < self.success_threshold <= 1.0:
             raise ValueError("success_threshold must be in (0, 1]")
         if (
@@ -186,6 +203,8 @@ class TrainingConfig:
     def __post_init__(self) -> None:
         if self.num_envs <= 0 or self.map_refresh_interval_steps <= 0:
             raise ValueError("num_envs and map_refresh_interval_steps must be positive")
+        if self.model.auxiliary_horizon > self.ppo.rollout_steps:
+            raise ValueError("auxiliary_horizon cannot exceed rollout_steps")
         if not self.curriculum:
             raise ValueError("at least one curriculum stage is required")
         if self.evaluation_interval_steps <= 0 or self.evaluation_num_envs <= 0:
