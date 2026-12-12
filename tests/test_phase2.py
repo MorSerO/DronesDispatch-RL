@@ -311,5 +311,226 @@ def test_constrained_lagrangian_ppo_updates_multiplier_and_trains(tmp_path) -> N
     )
     trainer.train(max_updates=1, save_final_checkpoint=True)
     assert (trainer.checkpoint_dir / "final.pt").exists()
-    # Sanity check unused import avoided.
     assert RewardConfig().separation_risk_enabled is False
+
+
+def test_training_yaml_wires_reward_and_perturbation_into_trainer_and_eval(tmp_path) -> None:
+    import pytest
+    import yaml
+
+    from dronesim.training.config import load_training_config
+    from dronesim.training.evaluate import evaluate_checkpoint
+
+    raw_cfg = {
+        "seed": 17,
+        "device": "cpu",
+        "num_envs": 2,
+        "run_dir": str(tmp_path / "yaml-run"),
+        "model": {
+            "d_model": 32,
+            "num_layers": 1,
+            "num_heads": 4,
+            "dim_feedforward": 64,
+            "head_hidden_size": 32,
+            "map_token_grid": 4,
+            "relation_attention": True,
+        },
+        "ppo": {
+            "total_env_steps": 64,
+            "rollout_steps": 8,
+            "update_epochs": 1,
+            "minibatch_size": 8,
+            "mixed_precision": False,
+        },
+        "reward": {
+            "separation_risk_enabled": True,
+            "separation_risk_weight": 2.5,
+            "separation_risk_margin_m": 8.0,
+            "no_fly_risk_enabled": True,
+            "no_fly_risk_weight": 3.0,
+            "no_fly_risk_margin_m": 20.0,
+        },
+        "perturbation": {
+            "enabled": True,
+            "seed": 77,
+            "wind_mean_xy": [1.5, -2.0],
+            "wind_gust_std": 0.4,
+            "dynamics_scale_range": [0.85, 0.95],
+            "position_noise_std_m": 0.5,
+            "velocity_noise_std_mps": 0.2,
+        },
+        "curriculum": [
+            {
+                "name": "C0_yaml",
+                "map_size": 200.0,
+                "drones": 2,
+                "pads": 4,
+                "buildings": 4,
+                "no_fly_zones": 1,
+                "tasks_per_drone": 1,
+                "episode_seconds": 5.0,
+            }
+        ],
+    }
+    yaml_path = tmp_path / "train_risk_perturb.yaml"
+    yaml_path.write_text(yaml.safe_dump(raw_cfg), encoding="utf-8")
+
+    cfg = load_training_config(yaml_path)
+    assert cfg.reward.separation_risk_enabled is True
+    assert cfg.reward.separation_risk_weight == 2.5
+    assert cfg.reward.no_fly_risk_enabled is True
+    assert cfg.reward.no_fly_risk_margin_m == 20.0
+    assert cfg.perturbation.enabled is True
+    assert cfg.perturbation.seed == 77
+    assert cfg.perturbation.wind_mean_xy == (1.5, -2.0)
+    assert cfg.perturbation.dynamics_scale_range == (0.85, 0.95)
+    assert cfg.perturbation.position_noise_std_m == 0.5
+
+    # Nested `simulator: {reward: ..., perturbation: ...}` form must also work.
+    nested_cfg = {k: v for k, v in raw_cfg.items() if k not in ("reward", "perturbation")}
+    nested_cfg["simulator"] = {
+        "reward": raw_cfg["reward"],
+        "perturbation": raw_cfg["perturbation"],
+    }
+    nested_path = tmp_path / "train_nested.yaml"
+    nested_path.write_text(yaml.safe_dump(nested_cfg), encoding="utf-8")
+    assert load_training_config(nested_path) == cfg
+
+    # Unknown top-level keys must fail loudly instead of being silently ignored.
+    bad_cfg = {**raw_cfg, "unknown_section": {"foo": 1}}
+    bad_path = tmp_path / "train_bad.yaml"
+    bad_path.write_text(yaml.safe_dump(bad_cfg), encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown training config keys"):
+        load_training_config(bad_path)
+
+    # Trainer and evaluator environments must receive the YAML reward & perturbation configs.
+    trainer = PPOTrainer(cfg)
+    assert trainer.env.config.reward == cfg.reward
+    assert trainer.env.config.perturbation == cfg.perturbation
+    scale = trainer.env.dynamics_scale
+    assert bool((scale >= 0.85).all() and (scale <= 0.95).all())
+    trainer.train(max_updates=1, save_final_checkpoint=True)
+    ckpt = trainer.checkpoint_dir / "final.pt"
+    eval_res = evaluate_checkpoint(cfg, ckpt, stage_index=0, episodes=1, num_envs=1, device="cpu")
+    assert eval_res.episodes == 1
+
+
+def test_local_obs_policy_view_and_checkpoint_controller_end_to_end(
+    tmp_path, monkeypatch
+) -> None:
+    import sys
+
+    import matplotlib
+    import yaml
+
+    matplotlib.use("Agg")
+
+    from dronesim.cli import build_policy_view_env, policy_view_main
+    from dronesim.sim import save_scenario
+    from dronesim.training.config import load_training_config
+    from dronesim.training.inference import CheckpointController
+    from dronesim.viewer import SimulationWindow
+
+    raw_cfg = {
+        "seed": 23,
+        "device": "cpu",
+        "num_envs": 2,
+        "run_dir": str(tmp_path / "local-view-run"),
+        "model": {
+            "d_model": 32,
+            "num_layers": 1,
+            "num_heads": 4,
+            "dim_feedforward": 64,
+            "head_hidden_size": 32,
+            "map_token_grid": 4,
+            "relation_attention": True,
+            "local_obs_grid_size": 16,
+            "local_obs_radius_m": 40.0,
+        },
+        "ppo": {
+            "total_env_steps": 64,
+            "rollout_steps": 8,
+            "update_epochs": 1,
+            "minibatch_size": 8,
+            "mixed_precision": False,
+        },
+        "reward": {"separation_risk_enabled": True, "separation_risk_weight": 1.5},
+        "perturbation": {"enabled": True, "seed": 5, "position_noise_std_m": 0.25},
+        "curriculum": [
+            {
+                "name": "C0_local_view",
+                "map_size": 220.0,
+                "drones": 2,
+                "pads": 4,
+                "buildings": 4,
+                "no_fly_zones": 1,
+                "tasks_per_drone": 1,
+                "episode_seconds": 8.0,
+            }
+        ],
+    }
+    yaml_path = tmp_path / "local_view.yaml"
+    yaml_path.write_text(yaml.safe_dump(raw_cfg), encoding="utf-8")
+    cfg = load_training_config(yaml_path)
+
+    trainer = PPOTrainer(cfg)
+    scenario_path = tmp_path / "view.scenario.json"
+    save_scenario(trainer.env.scenarios[0], scenario_path)
+    trainer.train(max_updates=1, save_final_checkpoint=True)
+    ckpt_path = trainer.checkpoint_dir / "final.pt"
+
+    # 1) Invoke policy_view_main() CLI entrypoint directly (stepping SimulationWindow headlessly).
+    stepped = {"count": 0}
+
+    def _headless_run(window: SimulationWindow) -> None:
+        try:
+            for _ in range(3):
+                actions = window.controller.act(window.env)
+                window.env.step(actions)
+                stepped["count"] += 1
+        finally:
+            window.env.close()
+
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    monkeypatch.setattr(SimulationWindow, "run", _headless_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "dronesim-policy-view",
+            str(ckpt_path),
+            str(scenario_path),
+            "--config",
+            str(yaml_path),
+            "--device",
+            "cpu",
+        ],
+    )
+    policy_view_main()
+    assert stepped["count"] == 3
+
+    # 2) Direct build_policy_view_env assertions + render frame.
+    view_env = build_policy_view_env(cfg, scenario_path, "cpu")
+    try:
+        obs, _ = view_env.reset(23)
+        assert "local_map" in obs
+        assert tuple(obs["local_map"].shape) == (1, 2, 4, 16, 16)
+        assert view_env.config.reward.separation_risk_enabled is True
+        assert view_env.config.perturbation.enabled is True
+        controller = CheckpointController(cfg, ckpt_path, view_env.device)
+        actions = controller.act(view_env)
+        assert tuple(actions.shape) == (1, 2, 3) and actions.isfinite().all()
+        view_env.step(actions)
+        frame = view_env.render(mode="rgb_array")
+        assert frame is not None and frame.ndim == 3
+    finally:
+        view_env.close()
+
+    # 3) Defensive fallback: CheckpointController also works even on a plain TensorDroneEnv.
+    plain_env = TensorDroneEnv([_thin_building_scenario()], device="cpu")
+    try:
+        controller = CheckpointController(cfg, ckpt_path, plain_env.device)
+        actions = controller.act(plain_env)
+        assert tuple(actions.shape) == (1, 1, 3) and actions.isfinite().all()
+    finally:
+        plain_env.close()

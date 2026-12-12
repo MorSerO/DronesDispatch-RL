@@ -8,6 +8,8 @@ from typing import Any
 
 import yaml
 
+from dronesim.sim.config import PerturbationConfig, RewardConfig
+
 
 @dataclass(frozen=True, slots=True)
 class ModelConfig:
@@ -252,6 +254,8 @@ class TrainingConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
     curriculum: tuple[CurriculumStage, ...] = field(default_factory=tuple)
+    reward: RewardConfig = field(default_factory=RewardConfig)
+    perturbation: PerturbationConfig = field(default_factory=PerturbationConfig)
 
     def __post_init__(self) -> None:
         if self.num_envs <= 0 or self.map_refresh_interval_steps <= 0:
@@ -269,12 +273,61 @@ class TrainingConfig:
         return asdict(self)
 
 
+_ALLOWED_TRAINING_KEYS = frozenset(
+    {
+        "seed",
+        "device",
+        "num_envs",
+        "map_refresh_interval_steps",
+        "evaluation_interval_steps",
+        "evaluation_num_envs",
+        "run_dir",
+        "model",
+        "ppo",
+        "curriculum",
+        "reward",
+        "perturbation",
+        "simulator",
+    }
+)
+
+
+def _extract_sim_section(data: dict[str, Any], name: str) -> dict[str, Any]:
+    top = data.get(name)
+    simulator = data.get("simulator")
+    nested = None
+    if simulator is not None:
+        if not isinstance(simulator, dict):
+            raise ValueError("training config 'simulator' section must be a mapping")
+        unknown_sim = set(simulator.keys()) - {"reward", "perturbation"}
+        if unknown_sim:
+            raise ValueError(
+                f"unsupported keys in training config 'simulator': {sorted(unknown_sim)}"
+            )
+        nested = simulator.get(name)
+    if top is not None and nested is not None:
+        raise ValueError(
+            f"specify '{name}' either at top level or under 'simulator', not both"
+        )
+    section = top if top is not None else nested
+    if section is None:
+        return {}
+    if not isinstance(section, dict):
+        raise ValueError(f"training config '{name}' section must be a mapping")
+    return section
+
+
 def load_training_config(path: str | Path) -> TrainingConfig:
     with Path(path).open("r", encoding="utf-8") as stream:
         data = yaml.safe_load(stream)
     if not isinstance(data, dict):
         raise ValueError("training config root must be a mapping")
+    unknown = set(data.keys()) - _ALLOWED_TRAINING_KEYS
+    if unknown:
+        raise ValueError(f"unknown training config keys: {sorted(unknown)}")
     stages = tuple(CurriculumStage(**stage) for stage in data.get("curriculum", ()))
+    reward_data = _extract_sim_section(data, "reward")
+    perturbation_data = _extract_sim_section(data, "perturbation")
     return TrainingConfig(
         seed=int(data.get("seed", 42)),
         device=str(data.get("device", "auto")),
@@ -286,6 +339,8 @@ def load_training_config(path: str | Path) -> TrainingConfig:
         model=ModelConfig(**data.get("model", {})),
         ppo=PPOConfig(**data.get("ppo", {})),
         curriculum=stages,
+        reward=RewardConfig(**reward_data),
+        perturbation=PerturbationConfig(**perturbation_data),
     )
 
 

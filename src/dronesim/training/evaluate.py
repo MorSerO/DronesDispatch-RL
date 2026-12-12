@@ -69,6 +69,8 @@ def evaluate_checkpoint(
             resolved_device,
             local_obs_grid_size=config.model.local_obs_grid_size,
             local_obs_radius_m=config.model.local_obs_radius_m,
+            reward=config.reward,
+            perturbation=config.perturbation,
         )
     else:
         scenario = load_scenario(scenario_path)
@@ -78,6 +80,8 @@ def evaluate_checkpoint(
             max_episode_steps=math.ceil(duration / 0.1),
             local_obs_grid_size=config.model.local_obs_grid_size,
             local_obs_radius_m=config.model.local_obs_radius_m,
+            reward=config.reward,
+            perturbation=config.perturbation,
         )
         env = TensorDroneEnv(
             [scenario] * num_envs,
@@ -163,6 +167,8 @@ def evaluate_checkpoint(
                         resolved_device,
                         local_obs_grid_size=config.model.local_obs_grid_size,
                         local_obs_radius_m=config.model.local_obs_radius_m,
+                        reward=config.reward,
+                        perturbation=config.perturbation,
                     )
                 else:
                     env = TensorDroneEnv(

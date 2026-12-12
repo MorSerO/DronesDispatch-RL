@@ -49,8 +49,8 @@ Small 有 1,776,028 个参数，Large 有 22,652,896 个参数。地图 CNN 输�
 ## 公平容量仲裁、安全风险与扰动开关
 
 - **公平容量仲裁**：`_task_valid()` 对所有已释放的队首任务开放，不再按机号顺序屏蔽高编号机。仅当同一物理步内实际申请起飞（`v_z > 0.05`）的无人机数量超过剩余 `max_active_tasks` 名额时，才按策略输出的爬升率 `v_z` 仲裁；完全平局使用与数组顺序和任务优先级无关的 64 位 SplitMix 哈希可复现破平。环境分别累计 `unreleased_wait_time`、`capacity_blocked_time`、`policy_wait_time` 与首次/末次离地时刻，容量阻塞期间不计入停滞惩罚。
-- **连续安全风险代价**（`RewardConfig`，默认关闭）：`separation_risk_enabled`（默认权重 `1.0`、触发裕度 `separation_risk_margin_m=5.0m`）在物理步最近点按柱面归一化风险 `(1-ρ_h)(1-ρ_z) * weight * dt` 计费，每无序机对各分担 `0.5`，并在已发生硬碰撞时抑制；`no_fly_risk_enabled`（默认权重 `2.0`、触发裕度 `no_fly_risk_margin_m=15.0m`）在距禁飞多边形边 `0..margin` 米内线性计费并在硬越界时抑制，避免重复计费。
-- **物理与观测扰动**（`PerturbationConfig`，默认关闭）：支持可设种子的常风/阵风位移（作用在 CCD 之前的真实物理轨迹）、动力学缩放系数以及仅作用于观测（含局部观测采样）而不改变物理真值的定位/测速噪声。
+- **连续安全风险代价**（`RewardConfig`，默认关闭）：可在训练 YAML 顶层 `reward:`（或 `simulator.reward:`）中直接启用。`separation_risk_enabled`（默认权重 `1.0`、触发裕度 `separation_risk_margin_m=5.0m`）在物理步最近点按柱面归一化风险 `(1-ρ_h)(1-ρ_z) * weight * dt` 计费，每无序机对各分担 `0.5`，并在已发生硬碰撞时抑制；`no_fly_risk_enabled`（默认权重 `2.0`、触发裕度 `no_fly_risk_margin_m=15.0m`）在距禁飞多边形边 `0..margin` 米内线性计费并在硬越界时抑制，避免重复计费。
+- **物理与观测扰动**（`PerturbationConfig`，默认关闭）：可在训练 YAML 顶层 `perturbation:`（或 `simulator.perturbation:`）中直接启用。支持可设种子的常风/阵风位移（作用在 CCD 之前的真实物理轨迹）、动力学缩放系数以及仅作用于观测（含局部观测采样）而不改变物理真值的定位/测速噪声。未知顶层 YAML 字段会直接报错，避免静默忽略。
 - **动作空间说明**：保留未约束三维高斯动作与固定 `tanh`+仿射物理映射（以及 `179° -> -179°` 的最短角差包装）。固定双射的雅可比行列式在 PPO 概率比与 KL 中精确抵消；日志中的 `entropy` 为原始高斯微分熵，与饱和后的物理动作熵不同，解读时需结合三轴 `action_std` 判断。
 
 ## 评测、基线对比与同步回放

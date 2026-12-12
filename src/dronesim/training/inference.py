@@ -29,6 +29,7 @@ class CheckpointController:
     def act(self, env: TensorDroneEnv) -> torch.Tensor:
         if env.device != self.device:
             raise ValueError(f"policy is on {self.device}, environment is on {env.device}")
+        obs = ensure_local_map_observation(env, env.observe(), self.model)
         with (
             torch.no_grad(),
             torch.autocast(
@@ -37,5 +38,32 @@ class CheckpointController:
                 enabled=self.amp_enabled,
             ),
         ):
-            actions, _, _, _ = self.model.act(env.observe(), deterministic=True)
+            actions, _, _, _ = self.model.act(obs, deterministic=True)
         return actions.float()
+
+
+def ensure_local_map_observation(
+    env: TensorDroneEnv,
+    observation: dict[str, torch.Tensor],
+    model: CloudBrainActorCritic,
+) -> dict[str, torch.Tensor]:
+    """Attach model-matched `local_map` if caller constructed an env without local obs."""
+    grid = model.config.local_obs_grid_size
+    if grid <= 0:
+        return observation
+    existing = observation.get("local_map")
+    if existing is not None and existing.shape[-2:] == (grid, grid):
+        return observation
+    position = (
+        env.positions + env._obs_pos_noise
+        if env.config.perturbation.enabled
+        else env.positions
+    )
+    local_map = env.maps.sample_local_patches(
+        position,
+        env.scenario_batch.drone_mask,
+        grid_size=grid,
+        radius_m=model.config.local_obs_radius_m,
+        altitude_limit=env.config.dynamics.altitude_limit,
+    )
+    return {**observation, "local_map": local_map}

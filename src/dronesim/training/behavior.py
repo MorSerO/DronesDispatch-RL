@@ -8,6 +8,7 @@ from statistics import mean
 import torch
 
 from dronesim.sim import FleetScenario, TensorDroneEnv
+from dronesim.sim.config import PerturbationConfig, RewardConfig
 from dronesim.sim.env import FlightPhase
 from dronesim.training.config import CurriculumStage
 from dronesim.training.curriculum import build_curriculum_env
@@ -174,6 +175,8 @@ def study(
     seed: int,
     *,
     include_capacity: bool = False,
+    reward: RewardConfig | None = None,
+    perturbation: PerturbationConfig | None = None,
 ) -> list[dict]:
     if not fleets or min(fleets) < 2 or len(set(fleets)) != len(fleets):
         raise ValueError("use distinct fleet sizes >= 2")
@@ -196,6 +199,8 @@ def study(
                 device,
                 local_obs_grid_size=model.config.local_obs_grid_size,
                 local_obs_radius_m=model.config.local_obs_radius_m,
+                reward=reward,
+                perturbation=perturbation,
             )
             try:
                 cases = [variants(s, stage.deadline_per_leg) for s in template.scenarios]

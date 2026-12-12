@@ -279,6 +279,25 @@ def evaluate_main() -> None:
     print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
 
 
+def build_policy_view_env(
+    config: object,
+    scenario_path: str | Path,
+    device: str | torch.device,
+) -> TensorDroneEnv:
+    """Build a viewer environment matching the policy config's local obs, reward & perturbation."""
+    from dronesim.sim.config import SimulatorConfig
+    from dronesim.training.config import TrainingConfig
+
+    assert isinstance(config, TrainingConfig)
+    sim_config = SimulatorConfig(
+        local_obs_grid_size=config.model.local_obs_grid_size,
+        local_obs_radius_m=config.model.local_obs_radius_m,
+        reward=config.reward,
+        perturbation=config.perturbation,
+    )
+    return TensorDroneEnv([load_scenario(scenario_path)], config=sim_config, device=device)
+
+
 def policy_view_main() -> None:
     _configure_gui_backend()
     from dronesim.training.config import load_training_config
@@ -296,7 +315,7 @@ def policy_view_main() -> None:
     device = arguments.device
     if device == "auto":
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    env = TensorDroneEnv([load_scenario(arguments.scenario)], device=device)
+    env = build_policy_view_env(config, arguments.scenario, device)
     controller = CheckpointController(config, arguments.checkpoint, env.device)
     SimulationWindow(env, controller=controller, record_path=arguments.record).run()
 
@@ -337,6 +356,8 @@ def behavior_main() -> None:
         args.num_envs,
         args.seed,
         include_capacity=args.include_capacity,
+        reward=config.reward,
+        perturbation=config.perturbation,
     )
     result = {
         "checkpoint": str(args.checkpoint), "stage": asdict(stage), "model": asdict(config.model),

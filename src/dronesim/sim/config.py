@@ -138,13 +138,19 @@ class PerturbationConfig:
     velocity_noise_std_mps: float = 0.0
 
     def __post_init__(self) -> None:
+        wind = tuple(float(v) for v in self.wind_mean_xy)
+        scale_range = tuple(float(v) for v in self.dynamics_scale_range)
+        if len(wind) != 2 or len(scale_range) != 2:
+            raise ValueError("wind_mean_xy and dynamics_scale_range must have two elements")
+        object.__setattr__(self, "wind_mean_xy", wind)
+        object.__setattr__(self, "dynamics_scale_range", scale_range)
         if (
             self.wind_gust_std < 0.0
             or self.position_noise_std_m < 0.0
             or self.velocity_noise_std_mps < 0.0
         ):
             raise ValueError("noise and gust standard deviations cannot be negative")
-        lo, hi = self.dynamics_scale_range
+        lo, hi = scale_range
         if lo <= 0.0 or lo > hi:
             raise ValueError("dynamics_scale_range must satisfy 0 < lo <= hi")
 

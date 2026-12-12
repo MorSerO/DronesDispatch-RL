@@ -92,6 +92,8 @@ def main() -> None:
             episode_seconds=stage.episode_seconds,
             num_envs=args.num_envs,
             device=args.device,
+            reward=base_cfg.reward,
+            perturbation=base_cfg.perturbation,
         ).to_dict()
 
     if args.include_fixed_launch_control:
@@ -109,6 +111,8 @@ def main() -> None:
             episode_seconds=stage.episode_seconds,
             num_envs=args.num_envs,
             device=args.device,
+            reward=base_cfg.reward,
+            perturbation=base_cfg.perturbation,
         ).to_dict()
 
     inference_ablations: dict[str, Any] = {}
@@ -129,6 +133,8 @@ def main() -> None:
             device=args.device,
             local_obs_grid_size=grid,
             local_obs_radius_m=radius,
+            reward=base_cfg.reward,
+            perturbation=base_cfg.perturbation,
         ).to_dict()
         if args.include_fixed_launch_control:
             fixed_ctrl = FixedLaunchControlWrapper(adapter, stagger_seconds=4.0)
@@ -145,6 +151,8 @@ def main() -> None:
                 device=args.device,
                 local_obs_grid_size=grid,
                 local_obs_radius_m=radius,
+                reward=base_cfg.reward,
+                perturbation=base_cfg.perturbation,
             ).to_dict()
         inference_ablations[label] = run_inference_ablations(
             model,

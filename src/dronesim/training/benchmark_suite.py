@@ -23,6 +23,7 @@ from dronesim.training.behavior import policy_actions
 from dronesim.training.buffer import TeacherBuffer
 from dronesim.training.config import CurriculumStage, ModelConfig, PPOConfig
 from dronesim.training.curriculum import build_curriculum_env
+from dronesim.training.inference import ensure_local_map_observation
 from dronesim.training.model import CloudBrainActorCritic
 from dronesim.training.ppo import PPOOptimizer
 
@@ -118,7 +119,7 @@ class PolicyControllerAdapter:
 
     @torch.no_grad()
     def act(self, env: TensorDroneEnv) -> torch.Tensor:
-        obs = env.observe()
+        obs = ensure_local_map_observation(env, env.observe(), self.model)
         if self.inference_variant in ("no_map", "no_peers"):
             return policy_actions(self.model, obs, self.inference_variant).float()
         action, _, _, _ = self.model.act(obs, deterministic=self.deterministic)

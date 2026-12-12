@@ -241,6 +241,8 @@ class PPOTrainer:
                         self.device,
                         local_obs_grid_size=self.config.model.local_obs_grid_size,
                         local_obs_radius_m=self.config.model.local_obs_radius_m,
+                        reward=self.config.reward,
+                        perturbation=self.config.perturbation,
                     )
                     try:
                         for mode in ("deterministic", "sampled"):
@@ -751,6 +753,8 @@ class PPOTrainer:
             self.device,
             local_obs_grid_size=self.config.model.local_obs_grid_size,
             local_obs_radius_m=self.config.model.local_obs_radius_m,
+            reward=self.config.reward,
+            perturbation=self.config.perturbation,
         )
 
     def _stage_seed(self) -> int:
