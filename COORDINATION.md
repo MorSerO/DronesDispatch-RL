@@ -11,22 +11,22 @@
 ```bash
 python -m pip install -e ".[dev]"
 python -m pytest -q
-dronesim-benchmark-training --config configs/train_research.yaml --stage 3 --num-envs 2 --rollout-steps 64 --epochs 1
-dronesim-train --config configs/train_research.yaml
+dronesim-benchmark-training --size small --stage 3 --num-envs 2 --rollout-steps 64 --epochs 1
+dronesim-train --size small
 ```
 
-基准命令只运行一次更新，不写正式训练断点。研究配置使用 C0 到 C3、1 至 4 架机、20M 环境步预算。课程晋级仍要满足成功率要求，预算耗尽也可能停在较早的课程。先看断点实际达到的阶段，再解释跨阶段评测。训练完成后可执行以下命令。
+基准命令只运行一次更新，不写正式训练断点。Small 使用 C0 到 C3、1 至 4 架机、20M 环境步预算。Large 使用 C0 到 C10、1 至 64 架机、400M 环境步预算。选择 Large 时将命令中的 `--size small` 改为 `--size large`，并使用 `artifacts/training/large` 里的断点。课程晋级仍要满足成功率要求，预算耗尽也可能停在较早的课程。先看断点实际达到的阶段，再解释跨阶段评测。训练完成后可执行以下命令。
 
 ```bash
-dronesim-evaluate artifacts/training/coordination-research/checkpoints/final.pt --config configs/train_research.yaml --stage 3 --episodes 128 --num-envs 16
-dronesim-behavior artifacts/training/coordination-research/checkpoints/final.pt --config configs/train_research.yaml --stage 3 --fleets 2 4 8 --episodes 16 --num-envs 8 --output artifacts/behavior.json
+dronesim-evaluate artifacts/training/small/checkpoints/final.pt --size small --stage 3 --episodes 128 --num-envs 16
+dronesim-behavior artifacts/training/small/checkpoints/final.pt --size small --stage 3 --fleets 2 4 8 --episodes 16 --num-envs 8 --output artifacts/training/small/behavior.json
 ```
 
-原 20M 参数模型使用 `configs/train_20m.yaml`。两种配置的网络宽度不同，不能直接交叉恢复。研究配置下从头训练，恢复时保持网络结构、辅助预测步数和课程定义一致。不要将流程试跑的断点作为收敛模型提交。
+两种规模使用相同的规则教师示范、四项学生考核、价值头预热和自主 PPO 流程。网络宽度不同，不能直接交叉恢复。恢复时保持网络结构、辅助预测步数和课程定义一致。不要将流程试跑的断点作为收敛模型提交。
 
 ## 模型与消融
 
-研究配置有 1,776,028 个参数。地图 CNN 输出最多 8×8 个空间单元。每个单元叠加归一化的二维中心坐标投影。各机用自身状态查询这些单元，随后聚合机间信息，再进入原有机队 Transformer。机间关系模块的每个注意力头都学习一个加性偏置，输入为归一化位置差、速度差、剩余时限差和归一化三维距离。距离使用归一化坐标，不能当作物理米数。补位机不会参与有效机的注意力。
+Small 有 1,776,028 个参数，Large 有 22,652,896 个参数。地图 CNN 输出最多 8×8 个空间单元。每个单元叠加归一化的二维中心坐标投影。各机用自身状态查询这些单元，随后聚合机间信息，再进入原有机队 Transformer。机间关系模块的每个注意力头都学习一个加性偏置，输入为归一化位置差、速度差、剩余时限差和归一化三维距离。距离使用归一化坐标，不能当作物理米数。补位机不会参与有效机的注意力。
 
 |试验|配置项|复现实验时的控制变量|
 |---|---|---|
@@ -34,11 +34,11 @@ dronesim-behavior artifacts/training/coordination-research/checkpoints/final.pt 
 |机间交互|`model.relation_attention` 取 true 或 false|关闭整个附加关系注意力层，保留原机队 Transformer|
 |短期预测|`model.auxiliary_horizon` 取 50 或 0|0 关闭辅助输出，保持主价值学习不变|
 |长期信用分配|`ppo.gae_lambda` 取 0.997 或 0.98|保持 gamma 为 0.9995 和相同的 rollout 步数|
-|时限变化|C2、C3 的 `min_deadline_fraction` 取 0.5 或 1|每条任务链独立抽取一个介于该值与 1 之间的系数，缩放生成到截止之间的时长，不改变航线、载荷和优先级|
+|时限变化|从 C2 开始的 `min_deadline_fraction` 取 0.5 或 1|每条任务链独立抽取一个介于该值与 1 之间的系数，缩放生成到截止之间的时长，不改变航线、载荷和优先级|
 
 主价值使用 GAE，PPO 的策略优势只来自主价值。辅助输出预测从当前动作开始未来 50 步（5 秒）内经过 reward_scale 缩放的未折扣回报之和，在首次终止时截断。未终止且剩余样本不足的 rollout 尾部不计入辅助损失。辅助步数不能超过 rollout 长度。PPO 中按 `ppo.auxiliary_coefficient` 加权辅助均方损失，日志 `short_value_loss` 记录加权前的半均方误差。价值预热时仍冻结共享表征。该模型没有跨步循环记忆。
 
-每个消融条件复制一份 YAML，设置独立的 `run_dir`，重新训练。建议至少使用 3 个训练种子、同一组独立评测场景，按种子报告差值和波动。20M 参数旧模型与研究配置同时改变了宽度和训练预算，二者直接对比无法归因到单个模块。
+每个消融条件复制一份 YAML，设置独立的 `run_dir`，重新训练。建议至少使用 3 个训练种子、同一组独立评测场景，按种子报告差值和波动。Small 与 Large 默认的训练预算和课程不同。要单独验证模型规模的影响，复制 `configs/train_small.yaml`，仅将其中的 `model` 替换成 `configs/train_large.yaml` 的 `model`，更改 `run_dir`。将该副本作为 `--config` 传给训练和评测命令，在相同课程、训练预算、场景和种子下对比。
 
 ## 两种评测回答不同的问题
 

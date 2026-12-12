@@ -21,7 +21,7 @@ class CheckpointController:
         self.device = torch.device(device)
         state = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
         self.model = CloudBrainActorCritic(config.model).to(self.device)
-        self.model.load_state_dict(state["model"])
+        self.model.load_policy_weights(state["model"])
         self.model.eval()
         self.amp_enabled = config.ppo.mixed_precision and self.device.type == "cuda"
         self.amp_dtype = torch.bfloat16 if config.ppo.amp_dtype == "bfloat16" else torch.float16

@@ -157,12 +157,25 @@ def headless_main() -> None:
     )
 
 
+def _model_options(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--size", choices=("small", "large"), type=str.lower, default="large",
+        help="training preset (default: large)",
+    )
+    group.add_argument("--config", type=Path, help="custom or legacy training YAML")
+
+
+def _config_path(args: argparse.Namespace) -> Path:
+    return args.config or Path("configs") / f"train_{args.size}.yaml"
+
+
 def train_main() -> None:
     from dronesim.training.config import load_training_config
     from dronesim.training.trainer import PPOTrainer
 
     parser = argparse.ArgumentParser(description="Train the Transformer cloud brain with PPO")
-    parser.add_argument("--config", type=Path, default=Path("configs/train_20m.yaml"))
+    _model_options(parser)
     parser.add_argument("--device")
     parser.add_argument("--num-envs", type=int)
     parser.add_argument("--total-steps", type=int)
@@ -173,7 +186,7 @@ def train_main() -> None:
     )
     parser.add_argument("--max-updates", type=int)
     arguments = parser.parse_args()
-    config = load_training_config(arguments.config)
+    config = load_training_config(_config_path(arguments))
     if arguments.device is not None:
         config = replace(config, device=arguments.device)
     if arguments.num_envs is not None:
@@ -201,16 +214,19 @@ def benchmark_training_main() -> None:
     from dronesim.training.trainer import PPOTrainer
 
     parser = argparse.ArgumentParser(description="Benchmark one Transformer PPO update")
-    parser.add_argument("--config", type=Path, default=Path("configs/train_20m.yaml"))
+    _model_options(parser)
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--stage", type=int, default=6)
+    parser.add_argument("--stage", type=int, help="default: C3 for Small, C6 for Large")
     parser.add_argument("--num-envs", type=int, default=8)
-    parser.add_argument("--rollout-steps", type=int, default=32)
+    parser.add_argument("--rollout-steps", type=int, default=64)
     parser.add_argument("--epochs", type=int, default=2)
     arguments = parser.parse_args()
-    base = load_training_config(arguments.config)
-    if not 0 <= arguments.stage < len(base.curriculum):
-        raise ValueError("stage index out of range")
+    base = load_training_config(_config_path(arguments))
+    stage = arguments.stage if arguments.stage is not None else min(6, len(base.curriculum) - 1)
+    if not 0 <= stage < len(base.curriculum):
+        parser.error("stage index out of range")
+    if arguments.rollout_steps < base.model.auxiliary_horizon:
+        parser.error(f"--rollout-steps must be at least {base.model.auxiliary_horizon}")
     ppo = replace(
         base.ppo,
         rollout_steps=arguments.rollout_steps,
@@ -224,9 +240,9 @@ def benchmark_training_main() -> None:
         base,
         device=arguments.device,
         num_envs=arguments.num_envs,
-        run_dir="artifacts/training/benchmark",
+        run_dir=str(Path(base.run_dir) / "benchmark"),
         ppo=ppo,
-        curriculum=(base.curriculum[arguments.stage],),
+        curriculum=(base.curriculum[stage],),
     )
     trainer = PPOTrainer(config)
     trainer.train(max_updates=1, save_final_checkpoint=False)
@@ -238,7 +254,7 @@ def evaluate_main() -> None:
 
     parser = argparse.ArgumentParser(description="Evaluate a cloud-brain checkpoint")
     parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("--config", type=Path, default=Path("configs/train_20m.yaml"))
+    _model_options(parser)
     parser.add_argument("--device")
     parser.add_argument("--stage", type=int)
     parser.add_argument("--scenario", type=Path, help="evaluate an editor-created scenario")
@@ -249,7 +265,7 @@ def evaluate_main() -> None:
     parser.add_argument("--stochastic", action="store_true", help="evaluate sampled policy actions")
     arguments = parser.parse_args()
     result = evaluate_checkpoint(
-        load_training_config(arguments.config),
+        load_training_config(_config_path(arguments)),
         arguments.checkpoint,
         stage_index=arguments.stage,
         episodes=arguments.episodes,
@@ -272,11 +288,11 @@ def policy_view_main() -> None:
     parser = argparse.ArgumentParser(description="View a trained policy on a custom scenario")
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("scenario", type=Path)
-    parser.add_argument("--config", type=Path, default=Path("configs/train_20m.yaml"))
+    _model_options(parser)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--record", type=Path)
     arguments = parser.parse_args()
-    config = load_training_config(arguments.config)
+    config = load_training_config(_config_path(arguments))
     device = arguments.device
     if device == "auto":
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -293,16 +309,16 @@ def behavior_main() -> None:
 
     parser = argparse.ArgumentParser(description="Paired autonomous fleet experiments")
     parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("--config", type=Path, default=Path("configs/train_research.yaml"))
+    _model_options(parser)
     parser.add_argument("--stage", type=int, default=3)
     parser.add_argument("--fleets", type=int, nargs="+", default=[2, 4])
     parser.add_argument("--episodes", type=int, default=16)
     parser.add_argument("--num-envs", type=int, default=16)
     parser.add_argument("--seed", type=int, default=6_000_043)
     parser.add_argument("--device")
-    parser.add_argument("--output", type=Path, default=Path("artifacts/behavior.json"))
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    config = load_training_config(args.config)
+    config = load_training_config(_config_path(args))
     if not 0 <= args.stage < len(config.curriculum):
         parser.error("stage index out of range")
     device = _resolve_device(args.device or config.device)
@@ -313,6 +329,8 @@ def behavior_main() -> None:
         "checkpoint": str(args.checkpoint), "stage": asdict(stage), "model": asdict(config.model),
         "seed": args.seed, "fleets": args.fleets, "summary": summarize(rows), "episodes": rows,
     }
+    if args.output is None:
+        args.output = Path(config.run_dir) / "behavior.json"
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
     print(json.dumps(result["summary"], indent=2))

@@ -14,8 +14,8 @@ services:
       - ./configs:/workspace/configs:ro
     command:
       - dronesim-train
-      - --config
-      - configs/train_20m.yaml
+      - --size
+      - "${DRONESIM_SIZE:-large}"
       - --device
       - cuda:0
     stop_grace_period: 5m

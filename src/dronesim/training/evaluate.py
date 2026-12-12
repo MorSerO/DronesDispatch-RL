@@ -75,7 +75,7 @@ def evaluate_checkpoint(
         )
         stage_name = f"custom:{scenario.name}"
     model = CloudBrainActorCritic(config.model).to(resolved_device)
-    model.load_state_dict(state["model"])
+    model.load_policy_weights(state["model"])
     model.eval()
     torch.manual_seed(seed)
     observation, _ = env.reset(seed)

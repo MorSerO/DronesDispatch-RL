@@ -43,8 +43,9 @@ def tiny_model_config() -> ModelConfig:
 
 
 class TransformerModelTests(unittest.TestCase):
-    def test_documented_model_has_about_twenty_million_parameters(self) -> None:
-        model = CloudBrainActorCritic()
+    def test_legacy_model_has_about_twenty_million_parameters(self) -> None:
+        legacy = load_training_config("configs/train_20m.yaml")
+        model = CloudBrainActorCritic(legacy.model)
         self.assertGreater(model.parameter_count, 20_000_000)
         self.assertLess(model.parameter_count, 21_000_000)
 
@@ -111,7 +112,7 @@ class PPOTests(unittest.TestCase):
         self.assertLess(after.item(), before.item())
 
     def test_c0_teacher_completes_random_point_to_point_routes(self) -> None:
-        stage = load_training_config("configs/train_20m.yaml").curriculum[0]
+        stage = load_training_config("configs/train_large.yaml").curriculum[0]
         env = build_curriculum_env(stage, 4, seed=42, device="cpu")
         try:
             metrics = run_baseline(env, RuleBasedController())
@@ -178,7 +179,7 @@ class PPOTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(torch.tensor(metrics.value_loss)))
 
     def test_default_training_config_has_gradual_curriculum(self) -> None:
-        config = load_training_config("configs/train_20m.yaml")
+        config = load_training_config("configs/train_large.yaml")
         self.assertEqual(config.ppo.total_env_steps, 400_000_000)
         self.assertEqual(config.map_refresh_interval_steps, 2_000_000)
         self.assertGreaterEqual(len(config.curriculum), 10)
@@ -289,7 +290,7 @@ class PPOTests(unittest.TestCase):
         self.assertEqual(trainer._assess_curriculum(batch_steps=2), "sustained_quality")
 
     def test_curriculum_maps_are_seeded_random_and_reproducible(self) -> None:
-        stage = load_training_config("configs/train_20m.yaml").curriculum[1]
+        stage = load_training_config("configs/train_large.yaml").curriculum[1]
         first = build_curriculum_env(stage, 1, seed=100, device="cpu")
         repeated = build_curriculum_env(stage, 1, seed=100, device="cpu")
         different = build_curriculum_env(stage, 1, seed=101, device="cpu")

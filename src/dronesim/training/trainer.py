@@ -668,7 +668,7 @@ class PPOTrainer:
             raise ValueError(
                 "Legacy checkpoint: use --warm-start to retrain with student validation"
             )
-        self.model.load_state_dict(state["model"])
+        self.model.load_policy_weights(state["model"])
         self.model.constrain_action_std()
         self.ppo.load_state_dict(state["ppo"])
         self.global_steps = int(state["global_steps"])
@@ -702,10 +702,7 @@ class PPOTrainer:
     def warm_start(self, path: str | Path) -> None:
         """Reuse actor weights with fresh optimizer, exploration, counters and gate."""
         state = torch.load(path, map_location=self.device, weights_only=False)
-        # Keep the new critic initialization; old value targets used a different reward.
-        weights = {key: value for key, value in state["model"].items()
-                   if key != "log_std" and not key.startswith("value_head.")}
-        self.model.load_state_dict(weights, strict=False)
+        self.model.load_policy_weights(state["model"], warm_start=True)
         self.model.constrain_action_std(reset=True)
         print(f"warm_started={path}; optimizer and student validation start fresh")
 

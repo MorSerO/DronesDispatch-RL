@@ -81,7 +81,11 @@ class CloudBrainActorCritic(nn.Module):
 
     def __init__(self, config: ModelConfig | None = None) -> None:
         super().__init__()
-        self.config = config or ModelConfig()
+        # The no-argument policy is Large. Explicit configs retain the original
+        # defaults for custom and pre-coordination checkpoints.
+        self.config = config or ModelConfig(
+            map_token_grid=8, relation_attention=True, auxiliary_horizon=50
+        )
         model = self.config
         self.map_encoder = MapEncoder(model.map_channels, model.d_model, model.map_token_grid)
         if model.map_token_grid > 1:
@@ -161,6 +165,41 @@ class CloudBrainActorCritic(nn.Module):
             torch.zeros_like(action_mean),
         )
         return action_mean, value
+
+    def load_policy_weights(
+        self, weights: Mapping[str, Tensor], *, warm_start: bool = False
+    ) -> None:
+        """Reject incompatible sizes before modifying parameters, even on warm starts."""
+        target = self.state_dict()
+        if warm_start:
+            # Only the old actor and shared backbone transfer. Spatial attention
+            # and fleet attention keep their initialization on legacy imports.
+            weights = {
+                key: value for key, value in weights.items()
+                if key != "log_std" and not key.startswith("value_head.")
+            }
+        missing = target.keys() - weights.keys()
+        if warm_start:
+            optional = (
+                "value_head.", "map_encoder.position.", "cross_attention.",
+                "query_norm.", "fleet_attention.",
+            )
+            missing = {
+                key for key in missing
+                if key not in {"log_std", "map_encoder.xy"} and not key.startswith(optional)
+            }
+        incompatible = [
+            key for key, value in weights.items()
+            if key not in target or target[key].shape != value.shape
+        ]
+        if missing or incompatible:
+            raise ValueError(
+                "Checkpoint architecture mismatch. Select the matching --size small/large "
+                "or --config (legacy 20M: configs/train_20m.yaml). "
+                "Small and Large weights cannot be interchanged. "
+                f"First differing keys: {sorted(missing.union(incompatible))[:3]}"
+            )
+        self.load_state_dict(weights, strict=not warm_start)
 
     def distribution(self, action_mean: Tensor) -> Normal:
         maximum = self.log_std.new_tensor(self.config.maximum_action_std).log()

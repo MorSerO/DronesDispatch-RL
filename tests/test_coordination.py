@@ -33,7 +33,7 @@ def model_config(**kwargs):
 
 
 def research():
-    return load_training_config("configs/train_research.yaml")
+    return load_training_config("configs/train_small.yaml")
 
 
 @pytest.mark.parametrize("grid", [1, 4, 8])

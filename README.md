@@ -1,21 +1,31 @@
-# DroneSim：无人机云脑张量仿真
+# DroneSim · Small 和 Large
 
-当前版本已经完成 `PROJECT_DOC.md` 中强化学习训练之前的第一阶段 **M1.1–M1.9**，并完成
-约 20M 参数的 Transformer-PPO 云脑训练框架。项目包含可视化应用、地图与任务编辑、
-张量化仿真、CUDA 并行、规则式基线、稳定的 RL 接口、课程学习、TensorBoard 日志与
-断点续训。仓库提供的是可训练代码和配置，不包含已经收敛的 400M steps 权重。
+DroneSim 用集中式 Transformer-PPO 控制城市低空配送机队。两种规模共用地图交叉注意力、
+机间关系注意力和长短期价值预测。策略每 0.1 秒输出航向、水平速度与爬升率，自主控制
+等待、起飞、飞行和降落。任务链由场景预分配。
 
-逐项验收记录见 `PHASE1_REPORT.md`。
+| 训练预设 | 参数量 | 宽度 / 层数 / 注意力头 | 课程范围 | 环境步预算 | 训练目录 |
+|---|---:|---:|---|---:|---|
+| [Small](configs/train_small.yaml) | 1,776,028 | 128 / 3 / 4 | C0–C3，1–4 机 | 20M | `artifacts/training/small` |
+| [Large](configs/train_large.yaml) | 22,652,896 | 512 / 6 / 8 | C0–C10，1–64 机 | 400M | `artifacts/training/large` |
 
-## 端到端机队协同研究
+在仓库根目录安装后，按需要选择一条训练命令。两者可以独立从头训练。
 
-新增 [研究配置](configs/train_research.yaml) 和 [配对实验指南](COORDINATION.md)。
-模型使用带二维位置编码的地图网格、机间关系注意力和长短期价值预测，仍以连续动作
-自主控制等待、起飞、飞行和降落。用 `dronesim-behavior` 可以在相同地图上交换
-两架无人机的截止时间或优先级，检查起飞顺序是否随任务改变。
+```bash
+dronesim-train --size small
+dronesim-train --size large
+```
 
-研究配置单独训练，原 `configs/train_20m.yaml` 继续用于既有 20M 模型。
-本次提供实现和实验工具，尚未验证研究模型在完整训练后的性能。
+训练、基准、评测、行为实验和策略可视化均可用 `--size small` 或 `--size large`，省略时默认
+Large。自定义实验或旧权重可改用 `--config 文件路径`，不同时传 `--size`。两种规模不能互相续训。
+下文的完整训练命令、课程表和日志以 Large 为例。
+
+**两种规模均保留 C0 规则教师。** 至少示范 1M 环境步后，学生需要在训练和保留场景上分别
+通过确定性与随机采样考核，四项成功率均达到 97% 才撤去教师控制。随后先预热价值头，
+再由学生执行 PPO，教师标签的损失权重逐渐降至零。C1 起无教师。评测和行为实验始终由学生独立执行。
+
+课程上限和预算描述训练计划。仓库未提供已收敛权重。参见[配对行为实验与消融指南](COORDINATION.md)
+和[第一阶段仿真平台验收](PHASE1_REPORT.md)。
 
 ## 已完成
 
@@ -35,9 +45,9 @@
 - 2D 地图/任务编辑器、JSON 轨迹录制和回放。
 - 完整场景编辑器：地图、无人机初始起降点、任务链、生成/截止时间、载荷和优先级。
 - Headless 批量运行；运动学、碰撞、任务和观测均保持在同一 PyTorch device。
-- 20,547,527 参数的地图 CNN + 机队 Transformer actor-critic。
+- Small / Large 两种规模的地图 CNN + 机队 Transformer actor-critic。
 - GPU PPO：GAE、裁剪策略/价值损失、KL 提前停止、梯度裁剪、BF16/FP16 混合精度。
-- 11 级小梯度课程、400M 环境步预算、自动显存档位、断点和训练吞吐基准。
+- Small 4 级、Large 11 级课程，支持显存档位、断点和训练吞吐基准。
 - C0 先由规则老师示范点对点起飞、巡航、降落，再撤去老师，使用独立的 PPO 采样考核策略。
 - 可复现 GPU Docker 镜像与 Compose 训练、监控和云端断点持久化配置。
 
@@ -107,11 +117,11 @@ hash -r
 先分别检查教师示范和 PPO 更新，再正式启动。以下命令从零开始，不带 `--resume`：
 
 ```bash
-dronesim-benchmark-training --device cuda:0 --stage 0 --num-envs 16 --rollout-steps 32 --epochs 1
-dronesim-benchmark-training --device cuda:0 --stage 1 --num-envs 8 --rollout-steps 32 --epochs 1
+dronesim-benchmark-training --device cuda:0 --stage 0 --num-envs 16 --rollout-steps 64 --epochs 1
+dronesim-benchmark-training --device cuda:0 --stage 1 --num-envs 8 --rollout-steps 64 --epochs 1
 mkdir -p logs
 nohup env PYTHONUNBUFFERED=1 "$CONDA_PREFIX/bin/dronesim-train" \
-  --config configs/train_20m.yaml --device cuda:0 \
+  --size large --device cuda:0 \
   > logs/train.log 2>&1 </dev/null &
 TRAIN_PROCESS_ID=$!
 echo "$TRAIN_PROCESS_ID"
@@ -125,7 +135,7 @@ tail -f logs/train.log
 ```bash
 nvidia-smi
 pgrep -af dronesim-train
-tail -n 1 artifacts/training/cloud-brain-20m-v2/metrics.jsonl
+tail -n 1 artifacts/training/large/metrics.jsonl
 ```
 
 安全停止时，如果仍在启动训练的同一个终端，可直接使用保存的进程号；重新登录后先用
@@ -141,8 +151,8 @@ tail -f logs/train.log
 
 ```bash
 nohup env PYTHONUNBUFFERED=1 "$CONDA_PREFIX/bin/dronesim-train" \
-  --config configs/train_20m.yaml --device cuda:0 \
-  --resume artifacts/training/cloud-brain-20m-v2/checkpoints/final.pt \
+  --size large --device cuda:0 \
+  --resume artifacts/training/large/checkpoints/final.pt \
   > logs/train-resume.log 2>&1 </dev/null &
 ```
 
@@ -172,6 +182,9 @@ Windows 虚拟环境中的 `dronesim-*.exe` 会记录安装时 Python 和项目�
 
 ## Docker / 云 GPU 部署
 
+Docker 与 Compose 默认使用 Large。Linux 下可用 `DRONESIM_SIZE=small docker compose up -d trainer`
+选择 Small。切换规模前确认当前训练已安全停止。
+
 仓库提供的 `Dockerfile` 固定使用 `pytorch/pytorch:2.11.0-cuda12.8-cudnn9-runtime`，并锁定
 NumPy、PyYAML、Matplotlib 和 TensorBoard 版本。这样云服务器不需要安装本项目的 Python、
 PyTorch 或 CUDA Toolkit；但宿主机仍必须有支持 CUDA 12.8 的 NVIDIA 驱动、Docker 和
@@ -197,8 +210,8 @@ docker compose logs -f trainer
 ```bash
 docker compose stop -t 300 trainer
 docker compose run --rm trainer dronesim-train \
-  --config configs/train_20m.yaml --device cuda:0 \
-  --resume artifacts/training/cloud-brain-20m-v2/checkpoints/final.pt
+  --size large --device cuda:0 \
+  --resume artifacts/training/large/checkpoints/final.pt
 ```
 
 容器收到 `SIGTERM`/`Ctrl+C` 后会完成当前 PPO update 并写 `final.pt`；Compose 提供 5 分钟
@@ -286,7 +299,7 @@ WebAgg，在默认浏览器中打开同一套编辑界面；无需修改命令�
 
 脚本自动优先选择 `cuda`，输出 PyTorch 版本、设备、观测形状和所有张量是否位于同一设备。
 
-## 20M Transformer-PPO 训练
+## Large 训练与恢复
 
 先运行一次完整的“采样 + GAE + PPO 更新”基准，确认 CUDA 路径、显存和数值都正常：
 
@@ -297,19 +310,19 @@ WebAgg，在默认浏览器中打开同一套编辑界面；无需修改命令�
 开始默认 400M 环境步训练：
 
 ```powershell
-.\.venv\Scripts\dronesim-train.exe --config configs\train_20m.yaml --device cuda:0
+.\.venv\Scripts\dronesim-train.exe --size large --device cuda:0
 ```
 
-断点默认每 5M steps 写入 `artifacts/training/cloud-brain-20m-v2/checkpoints/`。恢复时使用：
+断点默认每 5M steps 写入 `artifacts/training/large/checkpoints/`。恢复时使用：
 
 ```powershell
-.\.venv\Scripts\dronesim-train.exe --config configs\train_20m.yaml --resume artifacts\training\cloud-brain-20m-v2\checkpoints\step-5000000.pt
+.\.venv\Scripts\dronesim-train.exe --size large --resume artifacts\training\large\checkpoints\step-5000000.pt
 ```
 
 查看曲线：
 
 ```powershell
-.\.venv\Scripts\tensorboard.exe --logdir artifacts\training\cloud-brain-20m-v2\tensorboard
+.\.venv\Scripts\tensorboard.exe --logdir artifacts\training\large\tensorboard
 ```
 
 `metrics.jsonl` 同时记录 throughput、policy/value loss、entropy、KL、梯度范数、成功率、
@@ -323,7 +336,7 @@ WebAgg，在默认浏览器中打开同一套编辑界面；无需修改命令�
 训练启动时会先输出一次运行配置，例如：
 
 ```text
-model_parameters=20,547,527 device=cuda:0 num_envs=64 rollout=512 batch_steps=32768 minibatch=256 amp=True amp_dtype=bfloat16
+model_parameters=22,652,896 device=cuda:0 num_envs=64 rollout=512 batch_steps=32768 minibatch=256 amp=True amp_dtype=bfloat16
 ```
 
 | 字段 | 意义 |
@@ -374,7 +387,7 @@ steps=3,276,800/400,000,000 update=100 stage=C0_wait_liftoff phase=ppo stage_ste
 训练后用一组独立 seed 做确定性验收（不从策略分布采样）：
 
 ```powershell
-.\.venv\Scripts\dronesim-evaluate.exe artifacts\training\cloud-brain-20m-v2\checkpoints\final.pt --stage 10 --episodes 128 --num-envs 16 --device cuda:0
+.\.venv\Scripts\dronesim-evaluate.exe artifacts\training\large\checkpoints\final.pt --stage 10 --episodes 128 --num-envs 16 --device cuda:0
 ```
 
 评估输出平均 return、任务成功率、发生过碰撞的 episode 比例和平均迟到秒数；省略 `--stage`
@@ -382,26 +395,24 @@ steps=3,276,800/400,000,000 update=100 stage=C0_wait_liftoff phase=ppo stage_ste
 高度违规和任务逾期比例。程序会等每批所有场景结束后再换下一批独立 seed，避免短回合失败
 被重复采样而挤掉耗时较长的成功回合。
 
-### 旧实验迁移到修复后的训练流程
+### 旧权重与迁移
 
-新实验默认写入 `artifacts/training/cloud-brain-20m-v2`，与旧日志分开。可以从零训练，也可以
-复用旧示范权重；在已安装本项目的 Python 环境中执行：
+- 需要继续旧 20M 训练或复现旧评测，使用 `--config configs/train_20m.yaml`。
+- 原研究配置与 Small 的网络兼容。需要沿用原训练目录时，使用 `--config configs/train_research.yaml`。
+- 使用 `--resume` 时保持相同的网络、课程和优化器设置。旧 20M 网络缺少新增模块，不能直接恢复为 Large。
+- 若已有 22 维输入的旧 20M 权重，可用以下命令将兼容的策略头与共享骨干导入 Large。新注意力模块保持初始值，价值头、探索噪声、优化器、课程计数与教师考核重新开始。此方式不适用于 Small 和 Large 之间的迁移。
 
 ```bash
-python examples/train_cloud_brain.py --config configs/train_20m.yaml --device cuda:0 --warm-start artifacts/training/cloud-brain-20m/checkpoints/teacher-final.pt
+dronesim-train --size large --warm-start artifacts/training/cloud-brain-20m-v2/checkpoints/teacher-final.pt
 ```
 
-`--warm-start` 只复用策略和共享骨干，重新初始化 critic、优化器、探索噪声、步数和学生验收。
-旧版 checkpoint 不再直接 `--resume`，避免跳过新验收流程；新版 checkpoint 使用 `--resume`
-继续，会保存并恢复教师验收状态、实际自主步数、地图刷新进度和剩余 critic 预热更新数。
-`checkpoints/best-student.pt` 按训练/独立场景、确定性/采样四项成功率中的最低值择优保存。
-短程运行只用于验证流程，完整训练效果仍需独立场景验收。
+`checkpoints/best-student.pt` 按训练和保留场景中确定性与采样四项成功率的最低值择优保存。正式评测还需使用独立场景。
 
 在编辑器场景上进行数值评测和可视化评测：
 
 ```powershell
-.\.venv\Scripts\dronesim-evaluate.exe artifacts\training\cloud-brain-20m-v2\checkpoints\final.pt --scenario artifacts\maps\manual-map.scenario.json --episodes 1 --num-envs 1 --device cuda:0
-.\.venv\Scripts\dronesim-policy-view.exe artifacts\training\cloud-brain-20m-v2\checkpoints\final.pt artifacts\maps\manual-map.scenario.json --device cuda:0
+.\.venv\Scripts\dronesim-evaluate.exe artifacts\training\large\checkpoints\final.pt --scenario artifacts\maps\manual-map.scenario.json --episodes 1 --num-envs 1 --device cuda:0
+.\.venv\Scripts\dronesim-policy-view.exe artifacts\training\large\checkpoints\final.pt artifacts\maps\manual-map.scenario.json --device cuda:0
 ```
 
 第二条命令会打开训练策略控制下的地图窗口，可暂停、单步、倍速、点选无人机并录制轨迹。
@@ -457,16 +468,23 @@ padding。模型因此能同时观察地图、全部机队状态、任务目标�
 Transformer 没有加入无人机编号位置编码，因此交换无人机排列会等价地交换动作输出，避免策略
 记住“第几号飞机”。
 
-| 模块 | 结构 | 参数量 |
-|---|---|---:|
-| 地图编码器 | Conv `4→64→128→256→256`，GELU，全局池化，Linear `256→512` | 1,093,056 |
-| 无人机编码器 | 共享 MLP `22→512→512` | 274,432 |
-| 类型嵌入 | 地图/无人机各一个 512 维 token type | 1,024 |
-| 机队 Transformer | 6 层，`d_model=512`，8 heads，FFN=2048，Pre-LN，GELU | 18,914,304 |
-| 输出归一化 | LayerNorm 512 | 1,024 |
-| 策略头 | 每机共享 `512→256→3` | 132,099 |
-| 价值头 | 地图 token `512→256→1` | 131,585 |
-| **合计** | 含 3 个可学习 `log_std` | **20,547,527** |
+| 模块 | Small 参数量 | Large 参数量 |
+|---|---:|---:|
+| 地图 CNN、网格投影及二维位置编码 | 994,752 | 1,094,592 |
+| 地图交叉注意力与查询归一化 | 66,304 | 1,051,648 |
+| 机间关系注意力 | 66,516 | 1,051,928 |
+| 单机编码器 | 19,456 | 274,432 |
+| 类型嵌入 | 256 | 1,024 |
+| 机队 Transformer | 594,816 | 18,914,304 |
+| 输出归一化 | 256 | 1,024 |
+| 策略头 | 16,899 | 132,099 |
+| 长短期价值头 | 16,770 | 131,842 |
+| 可学习的 `log_std` | 3 | 3 |
+| **合计** | **1,776,028** | **22,652,896** |
+
+两者均用带二维位置编码的 8×8 地图网格。每架机单独查询地图，并根据相对位置、相对速度、
+剩余时限差和归一化距离聚合机间信息。全局地图表示与机队共同进入 Transformer。
+长期价值用于 PPO 优势估计，短期输出辅助预测未来 50 步内的回报。
 
 策略先输出三维高斯分布的未约束动作，再经 `tanh` 映射为目标航向 `[-π,π]`、目标水平速度
 `[0,20] m/s`、目标垂直速度 `[-5,5] m/s`。这些是连续目标而非瞬时状态；环境继续施加
@@ -476,7 +494,7 @@ Transformer 没有加入无人机编号位置编码，因此交换无人机排�
 PPO 对每架有效无人机计算裁剪概率比，再用同一个集中式 GAE advantage 训练共享策略；这样在
 机队规模从 1 增至 64 时不会因把 64 架飞机的 log-prob 相加而造成概率比指数爆炸。value 是
 每个环境一个集中式标量。默认 `rollout=512`、64 env（每次更新 32,768 环境步）、4 epochs、
-`γ=0.9995`、`λ=0.98`、clip/value-clip=0.2、entropy=0.001、max-grad-norm=0.5、target-KL=0.025。
+`γ=0.9995`、`λ=0.997`、clip/value-clip=0.2、entropy=0.001、max-grad-norm=0.5、target-KL=0.025。
 学习率从 `1.2e-4` 线性降至 `1.2e-5`，训练 reward 统一乘 `0.01` 以改善 critic 数值尺度。
 动作 raw 高斯的初始 std 为 `[0.06, 0.06, 0.06]`，上限分别为 `[0.15, 0.12, 0.10]`。
 每一级自主训练最初 1M 环境步的学习率倍率从 0.25 渐增到 1；有教师的级别还保留从 0.5
@@ -513,7 +531,7 @@ r_train = 0.01 * r_raw
 扣分，所以晚 30 秒一定比晚 10 秒更差。任务在 `generation_time` 前不可执行，云脑还必须学习
 任务出现后的调度、起飞时机和多机协调。奖励默认值由 `src/dronesim/sim/config.py` 中的
 `RewardConfig` 提供；`configs/default.yaml` 是对应配置示例，不会被训练器自动加载。
-训练折扣、探索和 reward_scale 在 `configs/train_20m.yaml` 配置。
+训练折扣、探索和 reward_scale 在 `configs/train_large.yaml` 配置。
 
 探索网格是每架无人机独立的 16×16 粗网格，同一格每回合只奖励一次，因此来回抖动不能刷分。
 任务生成后，只有 navigation_cost 比本任务历史最佳值进一步降低至少 0.02m，才重置停滞计时；
@@ -530,7 +548,11 @@ r_train = 0.01 * r_raw
 加速度能力约为无载荷的 50%，相同轨迹的基础能耗权重约为 2 倍；模型可以根据第 18 维观测
 提前调整起飞、制动和截止时间策略。
 
-### 课程设置
+### Large 课程设置
+
+C2 起，两种规模都按任务链抽取 0.5–1.0 的时限系数，缩放任务生成到截止之间的时长。
+下表中各段的时限为缩放前的基准。Small 的 C0 自主热身为 1M 步、连续达标要求为 500k 步，
+其余条件见 [Small 配置](configs/train_small.yaml)。
 
 课程故意拆成 11 个小台阶，并在**每次自主 PPO 更新后实时考核**；默认 64 env × 512 rollout，
 即约每 32,768 环境步检查一次。先经过 `min_env_steps` 热身，再至少收集
@@ -577,11 +599,14 @@ C0 的 `teacher_env_steps=1,000,000` 是最低示范预算。老师执行概率�
 默认每训练 2M 环境步就替换整批地图，seed 批次偏移 10,000,000；课程晋级时也会立即按新级别
 生成新地图。因此一个长课程不会在最初 64 张地图上反复训练。间隔由
 `map_refresh_interval_steps` 配置。后五级还逐步增加 active task 上限、episode 时长和每机任务数。
-所有课程字段均可直接在 `configs/train_20m.yaml` 修改；若研究重点是最终 64 机调度，可复制配置、
+所有课程字段均可直接在 `configs/train_large.yaml` 修改；若研究重点是最终 64 机调度，可复制配置、
 缩短 C0–C5 的 `min_env_steps` 或 `promotion_hold_steps`。由于观测现已从 20 维升级为 22 维，
 不要加载旧 20 维模型断点。
 
-### 显存档位与训练时间估算
+### 旧版模型的显存与时间参考
+
+下列历史数据来自单地图 token 的旧 20M 模型，尚未实测 Small 或 Large 的 GPU 吞吐。
+新预设的 minibatch 上限为 256。请用目标规模的 `dronesim-benchmark-training` 在实际 GPU 上重新测量。
 
 2026-08-15 在本项目环境（PyTorch 2.11.0+cu128、BF16、4 PPO epochs）对用户的 RTX 5060
 Laptop 8GB 实测：C2/2 机约 **1,437 steps/s**，C6/16 机约 **1,027 steps/s**，C10/64 机
@@ -606,7 +631,7 @@ env/minibatch。课程停留长度和笔记本 TGP 会造成很大差异，因�
 | RTX 5080 | 16GB | 96–128 / 512 | 2.8–4.5 天 |
 | RTX 5090 | 32GB | 128–192 / 1024 | 1.6–2.8 天 |
 
-显存档位默认由代码自动选择 minibatch：`<10GB→256`、`<16GB→384`、`<22GB→512`、
+历史配置按显存自动选择 minibatch：`<10GB→256`、`<16GB→384`、`<22GB→512`、
 `<30GB→768`、其余 1024；`num_envs` 可用 `--num-envs` 覆盖。先在目标机器运行同一 stage 6
 基准，再用 `预计秒数 ≈ 400,000,000 / 加权平均 steps/s` 修正表格。50 系桌面卡显存与核心规格
 参考 [NVIDIA GeForce 对比页](https://www.nvidia.com/en-us/geforce/graphics-cards/compare/?section=compare-specs)，
@@ -721,7 +746,7 @@ src/dronesim/sim/        场景、任务、运动学、碰撞、事件、KPI 和
 src/dronesim/viewer/     实时 Viewer、编辑器、录制回放和交互应用
 src/dronesim/rl/         RL 环境协议、动作校验、观测构建
 src/dronesim/training/   Transformer 模型、rollout buffer、GAE、PPO、课程与训练器
-configs/                 仿真默认配置和 20M/400M 训练配置
+configs/                 仿真默认配置、Small 和 Large 预设及旧版兼容配置
 examples/                Viewer、编辑器、Headless、训练、回放和加速检查入口
 tests/                   地图、仿真、张量、Viewer、CUDA 与训练组件测试
 ```

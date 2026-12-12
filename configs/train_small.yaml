@@ -1,0 +1,122 @@
+# Small · 128 × 3 · C0–C3
+seed: 42
+device: auto
+num_envs: 64
+map_refresh_interval_steps: 2000000
+run_dir: artifacts/training/small
+evaluation_interval_steps: 250000
+evaluation_num_envs: 64
+
+model:
+  map_token_grid: 8
+  relation_attention: true
+  auxiliary_horizon: 50
+  map_channels: 4
+  drone_state_size: 22
+  d_model: 128
+  num_layers: 3
+  num_heads: 4
+  dim_feedforward: 512
+  head_hidden_size: 128
+  dropout: 0.0
+  horizontal_speed_max: 20.0
+  vertical_speed_max: 5.0
+  initial_action_std: [0.06, 0.06, 0.06]
+  maximum_action_std: [0.15, 0.12, 0.10]
+
+ppo:
+  auxiliary_coefficient: 0.1
+  total_env_steps: 20000000
+  rollout_steps: 512
+  learning_rate: 0.00012
+  final_learning_rate: 0.000012
+  gamma: 0.9995
+  gae_lambda: 0.997
+  reward_scale: 0.01
+  update_epochs: 4
+  minibatch_size: 256
+  auto_minibatch: true
+  clip_coefficient: 0.2
+  value_clip_coefficient: 0.2
+  value_loss_coefficient: 0.5
+  entropy_coefficient: 0.001
+  critic_warmup_updates: 8
+  critic_pretrain_epochs: 1
+  transition_env_steps: 1000000
+  transition_learning_rate_scale: 0.25
+  transition_imitation_coefficient: 0.5
+  max_grad_norm: 0.5
+  target_kl: 0.025
+  normalize_advantages: true
+  anneal_learning_rate: true
+  mixed_precision: true
+  amp_dtype: bfloat16
+  checkpoint_interval_steps: 5000000
+  log_interval_updates: 1
+
+# 每次 PPO 更新都考核最近 200 个 episode。成功率连续满足 promotion_hold_steps 才晋级；
+# 跌破阈值会清零连续计数。max_env_steps=0 表示不按固定预算强制晋级。
+curriculum:
+  - name: C0_wait_liftoff
+    map_size: 120
+    drones: 1
+    pads: 2
+    buildings: 0
+    no_fly_zones: 0
+    tasks_per_drone: 1
+    deadline_per_leg: 120
+    episode_seconds: 180
+    success_threshold: 0.97
+    min_env_steps: 1000000
+    promotion_hold_steps: 500000
+    max_env_steps: 0
+    teacher_env_steps: 1000000
+    teacher_update_epochs: 1
+    # 示范预算是最低步数；训练/保留场景的确定性和采样成功率均达标才撤除老师。
+    teacher_eval_interval_steps: 100000
+    teacher_map_refresh_interval_steps: 65536
+    teacher_min_control_probability: 0.2
+
+  - name: C1_single_open
+    map_size: 180
+    drones: 1
+    pads: 3
+    buildings: 3
+    no_fly_zones: 0
+    tasks_per_drone: 2
+    deadline_per_leg: 180
+    episode_seconds: 300
+    success_threshold: 0.96
+    min_env_steps: 2000000
+    promotion_hold_steps: 500000
+    max_env_steps: 0
+
+  - name: C2_pair_sparse
+    map_size: 250
+    drones: 2
+    pads: 4
+    buildings: 8
+    no_fly_zones: 0
+    tasks_per_drone: 2
+    deadline_per_leg: 220
+    min_deadline_fraction: 0.5
+    episode_seconds: 420
+    success_threshold: 0.94
+    min_env_steps: 3000000
+    promotion_hold_steps: 500000
+    max_env_steps: 0
+
+  - name: C3_four_drones
+    map_size: 350
+    drones: 4
+    pads: 5
+    buildings: 15
+    no_fly_zones: 0
+    tasks_per_drone: 2
+    deadline_per_leg: 260
+    min_deadline_fraction: 0.5
+    episode_seconds: 540
+    success_threshold: 0.92
+    min_env_steps: 4000000
+    promotion_hold_steps: 500000
+    max_env_steps: 0

@@ -20,4 +20,4 @@ COPY examples/ ./examples/
 
 RUN python -c "import torch, dronesim; assert torch.__version__.startswith('2.11.0'); print(dronesim.__version__, torch.__version__)"
 
-CMD ["dronesim-train", "--config", "configs/train_20m.yaml", "--device", "cuda:0"]
+CMD ["dronesim-train", "--size", "large", "--device", "cuda:0"]
