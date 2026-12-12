@@ -219,3 +219,92 @@ class MapTensorBatch:
         no_fly_mask = inside_zone.any(dim=1).to(dtype)
 
         return torch.stack((occupancy, normalized_height, pad_heat, no_fly_mask), dim=1)
+
+    def sample_local_patches(
+        self,
+        positions: Tensor,
+        drone_mask: Tensor,
+        grid_size: int = 11,
+        radius_m: float = 50.0,
+        altitude_limit: float = 100.0,
+    ) -> Tensor:
+        """Sample `[B, N, 4, G, G]` egocentric local maps directly from raw vector geometry.
+
+        Channels at local offset `(dx, dy) in [-radius_m, +radius_m]^2` around `(x, y, z)`:
+        0: building footprint occupancy (0 or 1)
+        1: relative building height clearance `(building_height - z) / altitude_limit` in `[-1, 1]`
+           where occupied, else 0
+        2: no-fly polygon occupancy (0 or 1)
+        3: out-of-bounds mask (1 outside map bounds, 0 inside)
+        """
+        if grid_size <= 0 or radius_m <= 0.0 or altitude_limit <= 0.0:
+            raise ValueError("local patch grid_size, radius_m, and altitude_limit must be positive")
+        batch, num_drones, _ = positions.shape
+        dtype = positions.dtype
+        device = positions.device
+        offsets = torch.linspace(-radius_m, radius_m, grid_size, dtype=dtype, device=device)
+        oy, ox = torch.meshgrid(offsets, offsets, indexing="ij")  # [G, G]
+        num_pts = grid_size * grid_size
+        px = positions[:, :, 0:1] + ox.reshape(1, 1, num_pts)  # [B, N, P]
+        py = positions[:, :, 1:2] + oy.reshape(1, 1, num_pts)  # [B, N, P]
+        pz = positions[:, :, 2:3]  # [B, N, 1]
+
+        # 1) Buildings: [B, M, N, P]
+        buildings = self.buildings
+        b_mask = self.building_mask[:, :, None, None]
+        inside_b = (
+            (px[:, None] >= buildings[:, :, 0, None, None])
+            & (px[:, None] <= buildings[:, :, 2, None, None])
+            & (py[:, None] >= buildings[:, :, 1, None, None])
+            & (py[:, None] <= buildings[:, :, 3, None, None])
+            & b_mask
+        )
+        b_occ = inside_b.any(dim=1).to(dtype)  # [B, N, P]
+        b_height = torch.where(
+            inside_b,
+            buildings[:, :, 4, None, None],
+            torch.zeros((), dtype=dtype, device=device),
+        ).amax(dim=1)  # [B, N, P]
+        rel_height = torch.where(
+            b_occ > 0.0,
+            ((b_height - pz) / altitude_limit).clamp(-1.0, 1.0),
+            torch.zeros_like(b_height),
+        )
+
+        # 2) No-fly polygons: vectorized ray-cast over [B, Z, V, N*P]
+        flat_x = px.reshape(batch, num_drones * num_pts)
+        flat_y = py.reshape(batch, num_drones * num_pts)
+        vx = self.no_fly_vertices[:, :, :, None, 0]
+        vy = self.no_fly_vertices[:, :, :, None, 1]
+        nx = self.no_fly_next_vertices[:, :, :, None, 0]
+        ny = self.no_fly_next_vertices[:, :, :, None, 1]
+        dy = ny - vy
+        safe_dy = torch.where(
+            dy.abs() > torch.finfo(dtype).eps,
+            dy,
+            torch.ones((), dtype=dtype, device=device),
+        )
+        qx = flat_x[:, None, None, :]
+        qy = flat_y[:, None, None, :]
+        crosses = (
+            ((vy > qy) != (ny > qy))
+            & (qx < (nx - vx) * (qy - vy) / safe_dy + vx)
+            & self.no_fly_edge_mask[:, :, :, None]
+        )
+        inside_nfz = (crosses.sum(dim=2) % 2 == 1) & self.no_fly_zone_mask[:, :, None]
+        nfz_occ = inside_nfz.any(dim=1).reshape(batch, num_drones, num_pts).to(dtype)
+
+        # 3) Map bounds: [B, N, P]
+        bounds = self.bounds
+        out_of_bounds = (
+            (px < bounds[:, 0, None, None])
+            | (px > bounds[:, 2, None, None])
+            | (py < bounds[:, 1, None, None])
+            | (py > bounds[:, 3, None, None])
+        ).to(dtype)
+
+        stacked = torch.stack((b_occ, rel_height, nfz_occ, out_of_bounds), dim=2)
+        patches = stacked.reshape(batch, num_drones, 4, grid_size, grid_size)
+        return torch.where(
+            drone_mask[:, :, None, None, None], patches, torch.zeros_like(patches)
+        )

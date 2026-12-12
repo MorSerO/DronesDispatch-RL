@@ -13,7 +13,11 @@ from torch import Tensor
 from dronesim.maps.tensors import MapTensorBatch
 from dronesim.rl.api import BatchedObservation, validate_actions
 from dronesim.rl.observations import MapObservationBuilder
-from dronesim.sim.collisions import detect_safety_events
+from dronesim.sim.collisions import (
+    compute_no_fly_boundary_risk,
+    compute_separation_risk,
+    detect_safety_events,
+)
 from dronesim.sim.config import SimulatorConfig
 from dronesim.sim.scenario import FleetScenario, ScenarioTensorBatch
 
@@ -106,12 +110,25 @@ class TensorDroneEnv:
         self.elapsed_time = torch.zeros(self.num_envs, dtype=dtype, device=self.device)
         self.step_count = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.done = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.terminated = torch.zeros_like(self.done)
+        self.truncated = torch.zeros_like(self.done)
         self.completed_tasks = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.collision_count = torch.zeros_like(self.completed_tasks)
         self.altitude_violation_count = torch.zeros_like(self.completed_tasks)
         self.boundary_violation_count = torch.zeros_like(self.completed_tasks)
         self.no_fly_violation_count = torch.zeros_like(self.completed_tasks)
         self.separation_violation_steps = torch.zeros_like(self.completed_tasks)
+        self.separation_pair_event_count = torch.zeros_like(self.completed_tasks)
+        self.separation_pair_duration = torch.zeros(self.num_envs, dtype=dtype, device=self.device)
+        self.separation_risk_cost_total = torch.zeros_like(self.separation_pair_duration)
+        self.no_fly_risk_cost_total = torch.zeros_like(self.separation_pair_duration)
+        self.prev_separation_pairs = torch.zeros(
+            (self.num_envs, self.max_drones, self.max_drones),
+            dtype=torch.bool,
+            device=self.device,
+        )
+        self.drone_separation_risk_cost = torch.zeros(shape, dtype=dtype, device=self.device)
+        self.drone_no_fly_risk_cost = torch.zeros(shape, dtype=dtype, device=self.device)
         self.task_slots = torch.arange(
             self.scenario_batch.max_tasks_per_drone, device=self.device
         )
@@ -124,6 +141,24 @@ class TensorDroneEnv:
         self.accumulated_overdue = torch.zeros_like(self.distance_travelled)
         self.exploration_cell_count = torch.zeros_like(self.completed_tasks)
         self.stationary_time = torch.zeros(shape, dtype=dtype, device=self.device)
+        self.env_seeds = torch.tensor(self._seeds, dtype=torch.int64, device=self.device)
+        self.arbitration_keys = (
+            torch.arange(1, self.max_drones + 1, dtype=torch.int64, device=self.device)
+            .unsqueeze(0)
+            .expand(self.num_envs, -1)
+            .clone()
+        )
+        self.arbitration_keys = torch.where(
+            self.scenario_batch.drone_mask,
+            self.arbitration_keys,
+            torch.zeros_like(self.arbitration_keys),
+        )
+        self.unreleased_wait_time = torch.zeros(shape, dtype=dtype, device=self.device)
+        self.capacity_blocked_time = torch.zeros(shape, dtype=dtype, device=self.device)
+        self.policy_wait_time = torch.zeros(shape, dtype=dtype, device=self.device)
+        self.first_liftoff_time = torch.full(shape, -1.0, dtype=dtype, device=self.device)
+        self.last_liftoff_time = torch.full(shape, -1.0, dtype=dtype, device=self.device)
+        self.liftoff_count = torch.zeros(shape, dtype=torch.long, device=self.device)
         self.best_task_cost = self._navigation_cost(self.positions, self._current_target())
         grid_size = self.config.reward.exploration_grid_size
         self.exploration_visits = torch.zeros(
@@ -137,6 +172,15 @@ class TensorDroneEnv:
             initial_cells.unsqueeze(-1),
             self.scenario_batch.drone_mask.unsqueeze(-1),
         )
+        self._perturbation_rng = torch.Generator(device="cpu")
+        self._perturbation_rng.manual_seed(
+            int(self.config.perturbation.seed) * 1_000_003 + int(self._seeds[0])
+        )
+        self.dynamics_scale = torch.ones((self.num_envs, 1), dtype=dtype, device=self.device)
+        self._sample_dynamics_scale(torch.ones(self.num_envs, dtype=torch.bool, device=self.device))
+        self._obs_pos_noise = torch.zeros_like(self.positions)
+        self._obs_vel_noise = torch.zeros_like(self.velocities)
+        self._refresh_observation_noise()
         observation = self._observation()
         return observation, {"seeds": self._seeds, "metrics": self.metrics()}
 
@@ -174,21 +218,49 @@ class TensorDroneEnv:
         )
         navigation_before = self._navigation_cost(self.positions, target_before)
 
-        liftoff = (
-            (self.phase == FlightPhase.GROUND)
-            & task_valid_before
-            & (actions[:, :, 2] > dynamics.liftoff_vertical_speed_threshold)
-            & live_drone
+        task_exists = self._task_exists()
+        current_task_slot = self.task_index.clamp_max(self.scenario_batch.max_tasks_per_drone - 1)
+        already_started = (
+            torch.gather(self.task_started, 2, current_task_slot.unsqueeze(-1)).squeeze(-1)
+            & task_exists
         )
+        active_count = (already_started & live_drone).sum(dim=1)
+        available_slots = (self.scenario_batch.max_active_tasks - active_count).clamp_min(0)
+
+        grounded_pending = (
+            (self.phase == FlightPhase.GROUND) & task_exists & ~already_started & live_drone
+        )
+        liftoff_eligible = grounded_pending & task_valid_before
+        liftoff_request = liftoff_eligible & (
+            actions[:, :, 2] > dynamics.liftoff_vertical_speed_threshold
+        )
+        liftoff = self._arbitrate_liftoff(liftoff_request, actions[:, :, 2], available_slots)
+        unreleased_wait = grounded_pending & ~task_valid_before
+        capacity_blocked = liftoff_eligible & ~liftoff & (
+            liftoff_request | (available_slots[:, None] == 0)
+        )
+        policy_wait = liftoff_eligible & ~liftoff & ~liftoff_request & (
+            available_slots[:, None] > 0
+        )
+
+        dtype = self.maps.bounds.dtype
+        self.unreleased_wait_time = self.unreleased_wait_time + unreleased_wait.to(dtype) * self.dt
+        self.capacity_blocked_time = (
+            self.capacity_blocked_time + capacity_blocked.to(dtype) * self.dt
+        )
+        self.policy_wait_time = self.policy_wait_time + policy_wait.to(dtype) * self.dt
+        launch_time = self.elapsed_time[:, None].expand_as(self.first_liftoff_time)
+        self.first_liftoff_time = torch.where(
+            liftoff & (self.first_liftoff_time < 0.0), launch_time, self.first_liftoff_time
+        )
+        self.last_liftoff_time = torch.where(liftoff, launch_time, self.last_liftoff_time)
+        self.liftoff_count = self.liftoff_count + liftoff.to(torch.long)
+
         self.phase = torch.where(
             liftoff,
             torch.full_like(self.phase, FlightPhase.TAKEOFF),
             self.phase,
         )
-        current_task_slot = self.task_index.clamp_max(self.scenario_batch.max_tasks_per_drone - 1)
-        already_started = torch.gather(
-            self.task_started, 2, current_task_slot.unsqueeze(-1)
-        ).squeeze(-1)
         self.task_started.scatter_(
             2,
             current_task_slot.unsqueeze(-1),
@@ -230,12 +302,13 @@ class TensorDroneEnv:
             self.phase,
         )
 
+        perf_scale = payload_performance_scale * self.dynamics_scale
         target_yaw = torch.atan2(torch.sin(actions[:, :, 0]), torch.cos(actions[:, :, 0]))
         target_horizontal_speed = torch.minimum(
             actions[:, :, 1].clamp_min(0.0),
-            dynamics.horizontal_speed_max * payload_performance_scale,
+            dynamics.horizontal_speed_max * perf_scale,
         )
-        vertical_limit = dynamics.vertical_speed_max * payload_performance_scale
+        vertical_limit = dynamics.vertical_speed_max * perf_scale
         target_vertical_speed = torch.maximum(
             torch.minimum(actions[:, :, 2], vertical_limit), -vertical_limit
         )
@@ -248,9 +321,8 @@ class TensorDroneEnv:
         )
 
         yaw_delta = torch.atan2(torch.sin(target_yaw - self.yaw), torch.cos(target_yaw - self.yaw))
-        yaw_delta = yaw_delta.clamp(
-            -dynamics.yaw_rate_max * self.dt, dynamics.yaw_rate_max * self.dt
-        )
+        yaw_limit = dynamics.yaw_rate_max * self.dynamics_scale * self.dt
+        yaw_delta = torch.maximum(torch.minimum(yaw_delta, yaw_limit), -yaw_limit)
         self.yaw = torch.where(live_drone, self.yaw + yaw_delta, self.yaw)
         desired_horizontal_velocity = torch.stack(
             (
@@ -263,15 +335,15 @@ class TensorDroneEnv:
         horizontal_delta_norm = torch.linalg.vector_norm(horizontal_delta, dim=-1, keepdim=True)
         horizontal_scale = torch.clamp(
             dynamics.horizontal_acceleration_max
-            * payload_performance_scale.unsqueeze(-1)
+            * perf_scale.unsqueeze(-1)
             * self.dt
             / horizontal_delta_norm.clamp_min(1e-6),
             max=1.0,
         )
         new_horizontal_velocity = self.velocities[:, :, :2] + horizontal_delta * horizontal_scale
         vertical_delta = (target_vertical_speed - self.velocities[:, :, 2]).clamp(
-            -dynamics.vertical_acceleration_max * payload_performance_scale * self.dt,
-            dynamics.vertical_acceleration_max * payload_performance_scale * self.dt,
+            -dynamics.vertical_acceleration_max * perf_scale * self.dt,
+            dynamics.vertical_acceleration_max * perf_scale * self.dt,
         )
         new_vertical_velocity = self.velocities[:, :, 2] + vertical_delta
         self.velocities = torch.cat(
@@ -282,8 +354,33 @@ class TensorDroneEnv:
         )
 
         previous_positions = self.positions.clone()
-        self.positions = self.positions + self.velocities * self.dt
-        distance_moved = torch.linalg.vector_norm(self.positions - previous_positions, dim=-1)
+        displacement = self.velocities * self.dt
+        perturbation = self.config.perturbation
+        if perturbation.enabled:
+            wind_active = (self.phase != FlightPhase.GROUND) & live_drone
+            wind_xy = torch.tensor(
+                perturbation.wind_mean_xy, dtype=dtype, device=self.device
+            ).view(1, 1, 2)
+            if perturbation.wind_gust_std > 0.0:
+                gust = torch.randn(
+                    (self.num_envs, self.max_drones, 2),
+                    generator=self._perturbation_rng,
+                    dtype=torch.float32,
+                ).to(device=self.device, dtype=dtype)
+                wind_xy = wind_xy + gust * perturbation.wind_gust_std
+            wind_disp = torch.where(
+                wind_active.unsqueeze(-1),
+                wind_xy * self.dt,
+                torch.zeros_like(displacement[:, :, :2]),
+            )
+            displacement = torch.cat(
+                (displacement[:, :, :2] + wind_disp, displacement[:, :, 2:3]), dim=-1
+            )
+        self.positions = self.positions + displacement
+        motion_end_positions = self.positions.clone()
+        distance_moved = torch.linalg.vector_norm(
+            motion_end_positions - previous_positions, dim=-1
+        )
         reward_config = self.config.reward
         active_task_drone = task_valid_before & live_drone
         exploration_cells = self._exploration_cell_indices()
@@ -297,7 +394,7 @@ class TensorDroneEnv:
             (cell_was_visited | active_task_drone).unsqueeze(-1),
         )
         self.exploration_cell_count += new_exploration_cell.sum(dim=1)
-        navigation_after = self._navigation_cost(self.positions, target_before)
+        navigation_after = self._navigation_cost(motion_end_positions, target_before)
         # Only new progress toward the current delivery resets stagnation. Revisiting
         # cells, bobbing vertically or repeating the same approach cannot reset it.
         meaningful_activity = (
@@ -306,8 +403,9 @@ class TensorDroneEnv:
         self.best_task_cost = torch.where(
             active_task_drone & meaningful_activity, navigation_after, self.best_task_cost
         )
+        stagnation_eligible = active_task_drone & ~capacity_blocked
         self.stationary_time = torch.where(
-            active_task_drone & ~meaningful_activity,
+            stagnation_eligible & ~meaningful_activity,
             self.stationary_time + self.dt,
             torch.zeros_like(self.stationary_time),
         )
@@ -318,19 +416,37 @@ class TensorDroneEnv:
 
         target_after_motion = self._current_target()
         landing_distance = torch.linalg.vector_norm(
-            target_after_motion[:, :, :2] - self.positions[:, :, :2], dim=-1
+            target_after_motion[:, :, :2] - motion_end_positions[:, :, :2], dim=-1
         )
-        airborne_before_touchdown = self.phase != FlightPhase.GROUND
-        touchdown = (
-            airborne_before_touchdown
+        airborne_during_step = (self.phase != FlightPhase.GROUND) & live_drone
+        candidate_touchdown = (
+            airborne_during_step
             & task_valid_before
             & (
-                self.positions[:, :, 2]
+                motion_end_positions[:, :, 2]
                 <= target_after_motion[:, :, 2] + dynamics.touchdown_height_tolerance
             )
             & (landing_distance <= dynamics.pad_radius)
             & (self.velocities[:, :, 2] <= 0.0)
-            & live_drone
+        )
+        # Continuous safety check over the physical motion segment before pad snapping.
+        safety_events = detect_safety_events(
+            motion_end_positions,
+            live_drone,
+            airborne_during_step & ~candidate_touchdown,
+            self.maps,
+            dynamics,
+            self.config.safety,
+            previous_positions=previous_positions,
+            airborne_during_step=airborne_during_step,
+        )
+        collision = safety_events.collision
+        touchdown = (
+            candidate_touchdown
+            & ~collision
+            & ~safety_events.no_fly_violation
+            & ~safety_events.boundary_violation
+            & ~safety_events.altitude_violation
         )
         delivery_time = self.elapsed_time[:, None] + self.dt
         # Include already released tasks waiting behind the current leg. Count a
@@ -358,7 +474,7 @@ class TensorDroneEnv:
             torch.zeros_like(deadline_before),
         )
         self.positions = torch.where(
-            touchdown.unsqueeze(-1), target_after_motion[:, :, :3], self.positions
+            touchdown.unsqueeze(-1), target_after_motion[:, :, :3], motion_end_positions
         )
         self.velocities = torch.where(
             touchdown.unsqueeze(-1), torch.zeros_like(self.velocities), self.velocities
@@ -388,15 +504,6 @@ class TensorDroneEnv:
         self.energy = (self.energy - energy_delta).clamp_min(0.0)
         energy_depleted = (self.energy <= 0.0) & live_drone
 
-        safety_events = detect_safety_events(
-            self.positions,
-            live_drone,
-            airborne,
-            self.maps,
-            dynamics,
-            self.config.safety,
-        )
-        collision = safety_events.collision
         self.velocities = torch.where(
             collision.unsqueeze(-1), torch.zeros_like(self.velocities), self.velocities
         )
@@ -411,6 +518,62 @@ class TensorDroneEnv:
         self.no_fly_violation_count += safety_events.no_fly_violation.sum(dim=1)
         self.deadline_miss_count += expired.sum(dim=(1, 2))
         self.separation_violation_steps += safety_events.separation_violation.any(dim=1)
+
+        upper_tri = torch.triu(
+            torch.ones((self.max_drones, self.max_drones), dtype=torch.bool, device=self.device),
+            diagonal=1,
+        ).unsqueeze(0)
+        sep_pairs = safety_events.separation_pairs
+        col_pairs = safety_events.collision_pairs
+        assert sep_pairs is not None and col_pairs is not None
+        new_sep_pairs = sep_pairs & ~self.prev_separation_pairs
+        step_sep_pair_events = (new_sep_pairs & upper_tri).sum(dim=(1, 2))
+        step_sep_pair_active = (sep_pairs & upper_tri).sum(dim=(1, 2))
+        self.separation_pair_event_count += step_sep_pair_events
+        self.separation_pair_duration += step_sep_pair_active.to(dtype) * self.dt
+        self.prev_separation_pairs = torch.where(
+            live_env[:, None, None], sep_pairs, self.prev_separation_pairs
+        )
+
+        if reward_config.separation_risk_enabled:
+            sep_intensity = compute_separation_risk(
+                previous_positions,
+                motion_end_positions,
+                airborne_during_step,
+                self.config.safety,
+                col_pairs,
+                reward_config.separation_risk_margin_m,
+            )
+            separation_risk_cost = sep_intensity * (reward_config.separation_risk_weight * self.dt)
+        else:
+            separation_risk_cost = torch.zeros(
+                (self.num_envs, self.max_drones), dtype=dtype, device=self.device
+            )
+        if reward_config.no_fly_risk_enabled:
+            nfz_intensity = compute_no_fly_boundary_risk(
+                previous_positions[:, :, :2],
+                motion_end_positions[:, :, :2],
+                airborne_during_step,
+                self.maps,
+                safety_events.no_fly_violation,
+                reward_config.no_fly_risk_margin_m,
+            )
+            no_fly_risk_cost = nfz_intensity * (reward_config.no_fly_risk_weight * self.dt)
+        else:
+            no_fly_risk_cost = torch.zeros(
+                (self.num_envs, self.max_drones), dtype=dtype, device=self.device
+            )
+        separation_risk_cost = torch.where(
+            live_drone, separation_risk_cost, torch.zeros_like(separation_risk_cost)
+        )
+        no_fly_risk_cost = torch.where(
+            live_drone, no_fly_risk_cost, torch.zeros_like(no_fly_risk_cost)
+        )
+        self.drone_separation_risk_cost += separation_risk_cost
+        self.drone_no_fly_risk_cost += no_fly_risk_cost
+        self.separation_risk_cost_total += separation_risk_cost.sum(dim=1)
+        self.no_fly_risk_cost_total += no_fly_risk_cost.sum(dim=1)
+
         self.late_delivery_count += (task_lateness > 0.0).sum(dim=1)
         self.distance_travelled += (distance_moved * live_drone).sum(dim=1)
         self.energy_consumed += energy_delta.sum(dim=1)
@@ -435,26 +598,36 @@ class TensorDroneEnv:
         no_fly_terminal = safety_events.no_fly_violation.any(dim=1)
         energy_terminal = energy_depleted.any(dim=1)
         time_terminal = self.step_count >= self.config.max_episode_steps
-        self.done = (
-            self.done
-            | all_tasks_complete
+        terminated_step = live_env & (
+            all_tasks_complete
             | collision_terminal
             | altitude_terminal
             | boundary_terminal
             | no_fly_terminal
             | energy_terminal
-            | time_terminal
         )
+        truncated_step = live_env & time_terminal & ~terminated_step
+        self.terminated = self.terminated | terminated_step
+        self.truncated = self.truncated | truncated_step
+        self.done = self.done | terminated_step | truncated_step
         failed_terminal = live_env & self.done & ~all_tasks_complete
-        unfinished_tasks = (
-            self.scenario_batch.task_count - self.task_index
-        ).clamp_min(0).sum(dim=1)
+        unfinished_penalty_mask = (
+            failed_terminal
+            if reward_config.unfinished_task_on_truncation
+            else (terminated_step & ~all_tasks_complete)
+        )
+        unfinished_per_drone = (
+            (self.scenario_batch.task_count - self.task_index).clamp_min(0)
+            * self.scenario_batch.drone_mask
+        )
+        unfinished_tasks = unfinished_per_drone.sum(dim=1)
 
         weighted_progress = (navigation_before - navigation_after) * priority_weight
         weighted_completion = touchdown * priority_weight
         weighted_overdue = current_overdue * priority_weight
         weighted_lateness = task_lateness * priority_weight
-        progress = torch.where(task_valid_before, weighted_progress, 0.0).sum(dim=1)
+        drone_progress = torch.where(task_valid_before, weighted_progress, 0.0)
+        progress = drone_progress.sum(dim=1)
         reward = (
             reward_config.progress * progress
             + reward_config.completion * weighted_completion.sum(dim=1)
@@ -467,14 +640,57 @@ class TensorDroneEnv:
             - reward_config.overdue * weighted_overdue.sum(dim=1) * self.dt
             - reward_config.late_delivery * weighted_lateness.sum(dim=1)
             - reward_config.stagnation * stagnation_excess.sum(dim=1) * self.dt
-            - reward_config.unfinished_task * unfinished_tasks * failed_terminal
+            - reward_config.unfinished_task * unfinished_tasks * unfinished_penalty_mask
         ).to(self.maps.bounds.dtype)
+        if reward_config.separation_risk_enabled:
+            reward = reward - separation_risk_cost.sum(dim=1)
+        if reward_config.no_fly_risk_enabled:
+            reward = reward - no_fly_risk_cost.sum(dim=1)
         reward = torch.where(live_env, reward, torch.zeros_like(reward))
+
+        active_drone_count = live_drone.sum(dim=1, keepdim=True).clamp_min(1).to(dtype)
+        agent_fault = (
+            collision
+            | safety_events.altitude_violation
+            | safety_events.boundary_violation
+            | safety_events.no_fly_violation
+            | energy_depleted
+        )
+        agent_unfinished_mask = (
+            (truncated_step[:, None] & reward_config.unfinished_task_on_truncation)
+            | ((terminated_step & ~all_tasks_complete)[:, None] & agent_fault)
+        )
+        agent_rewards = (
+            reward_config.progress * drone_progress
+            + reward_config.completion * weighted_completion
+            + reward_config.exploration * new_exploration_cell.to(dtype)
+            - reward_config.collision * collision.to(dtype)
+            - reward_config.altitude_violation * safety_events.altitude_violation.to(dtype)
+            - reward_config.boundary_violation * safety_events.boundary_violation.to(dtype)
+            - (reward_config.time * self.dt) / active_drone_count
+            - reward_config.energy * energy_delta
+            - reward_config.overdue * weighted_overdue * self.dt
+            - reward_config.late_delivery * weighted_lateness
+            - reward_config.stagnation * stagnation_excess * self.dt
+            - reward_config.unfinished_task * unfinished_per_drone.to(dtype) * agent_unfinished_mask
+        ).to(dtype)
+        if reward_config.separation_risk_enabled:
+            agent_rewards = agent_rewards - separation_risk_cost
+        if reward_config.no_fly_risk_enabled:
+            agent_rewards = agent_rewards - no_fly_risk_cost
+        agent_rewards = torch.where(live_drone, agent_rewards, torch.zeros_like(agent_rewards))
 
         events = safety_events.as_dict()
         events.update(
             {
                 "liftoff": liftoff,
+                "liftoff_request": liftoff_request,
+                "unreleased_wait": unreleased_wait,
+                "capacity_blocked": capacity_blocked,
+                "policy_wait": policy_wait,
+                "separation_risk_cost": separation_risk_cost,
+                "no_fly_risk_cost": no_fly_risk_cost,
+                "separation_pair_events": step_sep_pair_events,
                 "takeoff_complete": takeoff_complete,
                 "landing_complete": touchdown,
                 "task_complete": touchdown,
@@ -489,11 +705,25 @@ class TensorDroneEnv:
                 "priority_weight": priority_weight,
                 "episode_complete": all_tasks_complete,
                 "timeout": time_terminal,
+                "terminated": terminated_step,
+                "truncated": truncated_step,
                 "failed_terminal": failed_terminal,
             }
         )
+        self._refresh_observation_noise()
         observation = self._observation()
-        return observation, reward, self.done.clone(), {"events": events, "metrics": self.metrics()}
+        return (
+            observation,
+            reward,
+            self.done.clone(),
+            {
+                "events": events,
+                "metrics": self.metrics(),
+                "terminated": terminated_step.clone(),
+                "truncated": truncated_step.clone(),
+                "agent_rewards": agent_rewards,
+            },
+        )
 
     def reset_done(self, done_mask: Tensor) -> tuple[BatchedObservation, dict[str, Any]]:
         """Reset selected environments in place without rebuilding static map tensors."""
@@ -533,6 +763,39 @@ class TensorDroneEnv:
         self.stationary_time = torch.where(
             drone_select, torch.zeros_like(self.stationary_time), self.stationary_time
         )
+        self.unreleased_wait_time = torch.where(
+            drone_select, torch.zeros_like(self.unreleased_wait_time), self.unreleased_wait_time
+        )
+        self.capacity_blocked_time = torch.where(
+            drone_select, torch.zeros_like(self.capacity_blocked_time), self.capacity_blocked_time
+        )
+        self.policy_wait_time = torch.where(
+            drone_select, torch.zeros_like(self.policy_wait_time), self.policy_wait_time
+        )
+        self.first_liftoff_time = torch.where(
+            drone_select, torch.full_like(self.first_liftoff_time, -1.0), self.first_liftoff_time
+        )
+        self.last_liftoff_time = torch.where(
+            drone_select, torch.full_like(self.last_liftoff_time, -1.0), self.last_liftoff_time
+        )
+        self.liftoff_count = torch.where(
+            drone_select, torch.zeros_like(self.liftoff_count), self.liftoff_count
+        )
+        self.prev_separation_pairs = torch.where(
+            vector_select,
+            torch.zeros_like(self.prev_separation_pairs),
+            self.prev_separation_pairs,
+        )
+        self.drone_separation_risk_cost = torch.where(
+            drone_select,
+            torch.zeros_like(self.drone_separation_risk_cost),
+            self.drone_separation_risk_cost,
+        )
+        self.drone_no_fly_risk_cost = torch.where(
+            drone_select,
+            torch.zeros_like(self.drone_no_fly_risk_cost),
+            self.drone_no_fly_risk_cost,
+        )
         self.best_task_cost = torch.where(
             drone_select,
             self._navigation_cost(self.positions, self._current_target()),
@@ -555,9 +818,15 @@ class TensorDroneEnv:
             "elapsed_time",
             "step_count",
             "done",
+            "terminated",
+            "truncated",
             "completed_tasks",
             "collision_count",
             "separation_violation_steps",
+            "separation_pair_event_count",
+            "separation_pair_duration",
+            "separation_risk_cost_total",
+            "no_fly_risk_cost_total",
             "altitude_violation_count",
             "boundary_violation_count",
             "no_fly_violation_count",
@@ -572,6 +841,8 @@ class TensorDroneEnv:
         ):
             value = getattr(self, attribute)
             setattr(self, attribute, torch.where(done_mask, torch.zeros_like(value), value))
+        self._sample_dynamics_scale(done_mask)
+        self._refresh_observation_noise(done_mask)
         observation = self._observation()
         return observation, {"reset_mask": done_mask, "metrics": self.metrics()}
 
@@ -586,6 +857,13 @@ class TensorDroneEnv:
             "throughput_per_hour": self.completed_tasks / elapsed * 3600.0,
             "collision_count": self.collision_count,
             "separation_violation_steps": self.separation_violation_steps,
+            "separation_violation_duration_s": (
+                self.separation_violation_steps.to(self.elapsed_time.dtype) * self.dt
+            ),
+            "separation_pair_event_count": self.separation_pair_event_count,
+            "separation_pair_duration_s": self.separation_pair_duration,
+            "separation_risk_cost": self.separation_risk_cost_total,
+            "no_fly_risk_cost": self.no_fly_risk_cost_total,
             "altitude_violation_count": self.altitude_violation_count,
             "boundary_violation_count": self.boundary_violation_count,
             "no_fly_violation_count": self.no_fly_violation_count,
@@ -597,6 +875,10 @@ class TensorDroneEnv:
             "energy_consumed": self.energy_consumed,
             "flight_time": self.flight_time,
             "exploration_cell_count": self.exploration_cell_count,
+            "unreleased_wait_time": self.unreleased_wait_time.sum(dim=1),
+            "capacity_blocked_time": self.capacity_blocked_time.sum(dim=1),
+            "policy_wait_time": self.policy_wait_time.sum(dim=1),
+            "launched_drones": (self.liftoff_count > 0).sum(dim=1),
         }
 
     def _navigation_cost(self, positions: Tensor, target: Tensor) -> Tensor:
@@ -639,12 +921,68 @@ class TensorDroneEnv:
             self._viewer.close()
             self._viewer = None
 
+    def _sample_dynamics_scale(self, mask: Tensor) -> None:
+        perturbation = self.config.perturbation
+        if not perturbation.enabled:
+            self.dynamics_scale = torch.where(
+                mask[:, None], torch.ones_like(self.dynamics_scale), self.dynamics_scale
+            )
+            return
+        lo, hi = perturbation.dynamics_scale_range
+        if hi == lo:
+            sampled = torch.full_like(self.dynamics_scale, lo)
+        else:
+            u = torch.rand(
+                (self.num_envs, 1), generator=self._perturbation_rng, dtype=torch.float32
+            ).to(device=self.device, dtype=self.dynamics_scale.dtype)
+            sampled = lo + (hi - lo) * u
+        self.dynamics_scale = torch.where(mask[:, None], sampled, self.dynamics_scale)
+
+    def _refresh_observation_noise(self, mask: Tensor | None = None) -> None:
+        perturbation = self.config.perturbation
+        if not perturbation.enabled:
+            self._obs_pos_noise.zero_()
+            self._obs_vel_noise.zero_()
+            return
+        dtype = self.positions.dtype
+        if perturbation.position_noise_std_m > 0.0:
+            raw_pos = (
+                torch.randn(
+                    self.positions.shape, generator=self._perturbation_rng, dtype=torch.float32
+                ).to(device=self.device, dtype=dtype)
+                * perturbation.position_noise_std_m
+            )
+            if mask is None:
+                self._obs_pos_noise = raw_pos
+            else:
+                self._obs_pos_noise = torch.where(mask[:, None, None], raw_pos, self._obs_pos_noise)
+        else:
+            self._obs_pos_noise.zero_()
+        if perturbation.velocity_noise_std_mps > 0.0:
+            raw_vel = (
+                torch.randn(
+                    self.velocities.shape, generator=self._perturbation_rng, dtype=torch.float32
+                ).to(device=self.device, dtype=dtype)
+                * perturbation.velocity_noise_std_mps
+            )
+            if mask is None:
+                self._obs_vel_noise = raw_vel
+            else:
+                self._obs_vel_noise = torch.where(mask[:, None, None], raw_vel, self._obs_vel_noise)
+        else:
+            self._obs_vel_noise.zero_()
+
     def _observation(self) -> BatchedObservation:
         dynamics = self.config.dynamics
         bounds = self.maps.bounds
         target = self._current_target()
         task_valid = self._task_valid()
-        position = self.positions
+        if self.config.perturbation.enabled:
+            position = self.positions + self._obs_pos_noise
+            velocity = self.velocities + self._obs_vel_noise
+        else:
+            position = self.positions
+            velocity = self.velocities
         normalized_position = torch.stack(
             (
                 (position[:, :, 0] - bounds[:, None, 0])
@@ -657,15 +995,15 @@ class TensorDroneEnv:
         )
         normalized_velocity = torch.stack(
             (
-                self.velocities[:, :, 0] / dynamics.horizontal_speed_max,
-                self.velocities[:, :, 1] / dynamics.horizontal_speed_max,
-                self.velocities[:, :, 2] / dynamics.vertical_speed_max,
+                velocity[:, :, 0] / dynamics.horizontal_speed_max,
+                velocity[:, :, 1] / dynamics.horizontal_speed_max,
+                velocity[:, :, 2] / dynamics.vertical_speed_max,
             ),
             dim=-1,
         )
         heading = torch.stack((torch.cos(self.yaw), torch.sin(self.yaw)), dim=-1)
         horizontal_speed = (
-            torch.linalg.vector_norm(self.velocities[:, :, :2], dim=-1, keepdim=True)
+            torch.linalg.vector_norm(velocity[:, :, :2], dim=-1, keepdim=True)
             / dynamics.horizontal_speed_max
         )
         phase = functional.one_hot(self.phase, num_classes=4).to(position.dtype)
@@ -719,23 +1057,59 @@ class TensorDroneEnv:
         drones = torch.where(
             self.scenario_batch.drone_mask.unsqueeze(-1), drones, torch.zeros_like(drones)
         )
-        return {
+        obs: BatchedObservation = {
             "map_feat": self._map_observations.map_feat,
             "drones": drones,
             "drone_mask": self.scenario_batch.drone_mask,
         }
+        if self.config.local_obs_grid_size > 0:
+            obs["local_map"] = self.maps.sample_local_patches(
+                position,
+                self.scenario_batch.drone_mask,
+                grid_size=self.config.local_obs_grid_size,
+                radius_m=self.config.local_obs_radius_m,
+                altitude_limit=dynamics.altitude_limit,
+            )
+        return obs
 
     def _task_valid(self) -> Tensor:
+        """All head-of-chain tasks that exist and are released (never index-gated)."""
         generation_time = self._current_task_value(self.scenario_batch.task_generation_time)
         exists = self._task_exists()
         task_slot = self.task_index.clamp_max(self.scenario_batch.max_tasks_per_drone - 1)
         started = torch.gather(self.task_started, 2, task_slot.unsqueeze(-1)).squeeze(-1) & exists
-        released_candidate = exists & (self.elapsed_time[:, None] >= generation_time) & ~started
-        active_count = started.sum(dim=1)
-        available_slots = (self.scenario_batch.max_active_tasks - active_count).clamp_min(0)
-        candidate_rank = released_candidate.to(torch.long).cumsum(dim=1)
-        admitted = released_candidate & (candidate_rank <= available_slots[:, None])
-        return exists & (started | admitted)
+        return exists & (started | (self.elapsed_time[:, None] >= generation_time))
+
+    def _arbitrate_liftoff(
+        self,
+        requests: Tensor,
+        commanded_vz: Tensor,
+        available_slots: Tensor,
+    ) -> Tensor:
+        """Admit liftoff requests fairly without array-order or task-priority bias.
+
+        All requesters are admitted when total requests <= available_slots. When
+        requests exceed capacity, applicants are ordered by commanded climb rate
+        (policy output) with exact ties broken by a bijective 64-bit hash of
+        `(env_seed, step_count, arbitration_key)` using pairwise strict ranking
+        so array position and padded slots never affect outcomes.
+        """
+        request_count = requests.sum(dim=1)
+        within_capacity = request_count <= available_slots
+        salt = _mix64(
+            self.env_seeds * -7046029254386353131 + self.step_count.to(torch.int64) + 1
+        )
+        tie = _mix64(self.arbitration_keys ^ salt[:, None])
+        vz_i = commanded_vz[:, :, None]
+        vz_j = commanded_vz[:, None, :]
+        tie_i = tie[:, :, None]
+        tie_j = tie[:, None, :]
+        strictly_better = requests[:, None, :] & (
+            (vz_j > vz_i) | ((vz_j == vz_i) & (tie_j > tie_i))
+        )
+        rank = strictly_better.sum(dim=2)
+        arbitrated = requests & (rank < available_slots[:, None])
+        return torch.where(within_capacity[:, None], requests, arbitrated)
 
     def _task_exists(self) -> Tensor:
         return (self.task_index < self.scenario_batch.task_count) & self.scenario_batch.drone_mask
@@ -776,6 +1150,17 @@ class TensorDroneEnv:
         cell_x = (normalized_x * grid_size).floor().long().clamp(0, grid_size - 1)
         cell_y = (normalized_y * grid_size).floor().long().clamp(0, grid_size - 1)
         return cell_y * grid_size + cell_x
+
+
+def _mix64(values: Tensor) -> Tensor:
+    """Bijective 64-bit SplitMix hash in signed int64 for reproducible tie-breaking."""
+    x = values.to(torch.int64)
+    x = x ^ ((x >> 30) & 0x3_FFFF_FFFF)
+    x = x * -4658895280553007687
+    x = x ^ ((x >> 27) & 0x1F_FFFF_FFFF)
+    x = x * -7723592293110705685
+    x = x ^ ((x >> 31) & 0x1_FFFF_FFFF)
+    return x
 
 
 def _resolve_device(device: str | torch.device) -> torch.device:

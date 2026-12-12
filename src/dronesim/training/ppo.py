@@ -24,6 +24,10 @@ class PPOUpdateMetrics:
     optimizer_steps: int = 0
     imitation_loss: float = 0.0
     short_value_loss: float = 0.0
+    agent_value_loss: float = 0.0
+    cost_value_loss: float = 0.0
+    mean_safety_cost: float = 0.0
+    lagrange_multiplier: float = 0.0
 
 
 def short_value_loss(values: torch.Tensor, batch: RolloutBatch) -> torch.Tensor:
@@ -52,6 +56,9 @@ class PPOOptimizer:
         self.amp_dtype = torch.bfloat16 if config.amp_dtype == "bfloat16" else torch.float16
         scaler_enabled = self.amp_enabled and self.amp_dtype == torch.float16
         self.scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
+        self.lagrange_multiplier = (
+            float(config.lagrange_multiplier_init) if config.cost_constraint_enabled else 0.0
+        )
 
     def imitate(
         self, buffer: TeacherBuffer, minibatch_size: int, epochs: int = 1
@@ -83,45 +90,75 @@ class PPOOptimizer:
                 self.scaler.update()
                 total_loss += float(loss.detach())
                 updates += 1
+        self.model.invalidate_map_cache()
         return total_loss / updates
 
     def pretrain_value(self, buffer: RolloutBuffer, minibatch_size: int) -> PPOUpdateMetrics:
-        """Fit only the value head, leaving the policy and shared representation intact."""
+        """Fit only the critic head(s), leaving the policy and shared representation intact."""
         if buffer.position != buffer.rollout_steps:
             raise ValueError("critic pretraining requires a complete rollout")
         self.model.eval()
-        losses, gradients, short_losses = [], [], []
+        losses, gradients, short_losses, agent_losses, cost_losses = [], [], [], [], []
+        critic_params = self.model.critic_parameters()
         for _epoch in range(self.config.critic_pretrain_epochs):
             for batch in buffer.minibatches(minibatch_size):
+                mask_float = batch.observation["drone_mask"].to(torch.float32)
+                active_count = mask_float.sum().clamp_min(1.0)
                 with torch.autocast(
                     self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled
                 ):
-                    _, values = self.model.forward_values(
+                    _, values, agent_values, cost_values = self.model.forward_extended(
                         batch.observation, detach_value_features=True
                     )
                     short_loss = short_value_loss(values, batch)
                     primary = 0.5 * (values[:, 0].float() - batch.returns).square().mean()
-                    loss = primary + self.config.auxiliary_coefficient * short_loss
+                    agent_loss = values.new_zeros(())
+                    if agent_values is not None and batch.agent_returns is not None:
+                        err = (agent_values.float() - batch.agent_returns).square()
+                        agent_loss = 0.5 * (err * mask_float).sum() / active_count
+                    cost_loss = values.new_zeros(())
+                    if cost_values is not None and batch.cost_returns is not None:
+                        cost_loss = 0.5 * (cost_values.float() - batch.cost_returns).square().mean()
+                    loss = (
+                        primary
+                        + self.config.auxiliary_coefficient * short_loss
+                        + self.config.agent_value_loss_coefficient * agent_loss
+                        + self.config.cost_value_loss_coefficient * cost_loss
+                    )
                 self.optimizer.zero_grad(set_to_none=True)
                 self.scaler.scale(loss).backward()
                 self.scaler.unscale_(self.optimizer)
-                gradient = torch.nn.utils.clip_grad_norm_(
-                    self.model.value_head.parameters(), self.config.max_grad_norm
-                )
+                gradient = torch.nn.utils.clip_grad_norm_(critic_params, self.config.max_grad_norm)
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
                 losses.append(float(primary.detach()))
                 short_losses.append(float(short_loss.detach()))
+                agent_losses.append(float(agent_loss.detach()))
+                cost_losses.append(float(cost_loss.detach()))
                 gradients.append(float(gradient))
+        self.model.invalidate_map_cache()
         return PPOUpdateMetrics(
-            0.0, sum(losses) / len(losses), 0.0, 0.0, 0.0,
-            sum(gradients) / len(gradients), self.config.critic_pretrain_epochs,
-            optimizer_steps=len(losses), short_value_loss=sum(short_losses) / len(short_losses),
+            0.0,
+            sum(losses) / len(losses),
+            0.0,
+            0.0,
+            0.0,
+            sum(gradients) / len(gradients),
+            self.config.critic_pretrain_epochs,
+            optimizer_steps=len(losses),
+            short_value_loss=sum(short_losses) / len(short_losses),
+            agent_value_loss=sum(agent_losses) / len(agent_losses),
+            cost_value_loss=sum(cost_losses) / len(cost_losses),
+            lagrange_multiplier=self.lagrange_multiplier,
         )
 
     def update(
-        self, buffer: RolloutBuffer, minibatch_size: int,
-        *, imitation_coefficient: float = 0.0,
+        self,
+        buffer: RolloutBuffer,
+        minibatch_size: int,
+        *,
+        imitation_coefficient: float = 0.0,
+        observed_episode_cost: float | None = None,
     ) -> PPOUpdateMetrics:
         config = self.config
         if buffer.position != buffer.rollout_steps:
@@ -130,10 +167,18 @@ class PPOOptimizer:
         self.model.eval()
         if imitation_coefficient and not buffer.has_teacher_actions:
             raise ValueError("PPO imitation requires teacher labels for every rollout state")
+        hybrid = config.credit_assignment_mode == "hybrid"
+        if hybrid and not (self.model.config.per_agent_critic and buffer.per_agent):
+            raise ValueError("hybrid PPO requires per_agent_critic model and per_agent buffer")
+        constrained = config.cost_constraint_enabled
+        if constrained and not buffer.track_cost:
+            raise ValueError("cost_constraint_enabled requires buffer with track_cost=True")
         totals = {
             "policy": 0.0,
             "value": 0.0,
             "short": 0.0,
+            "agent_value": 0.0,
+            "cost_value": 0.0,
             "entropy": 0.0,
             "kl": 0.0,
             "clip": 0.0,
@@ -148,7 +193,35 @@ class PPOOptimizer:
             buffer.advantages.copy_(
                 (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
             )
+            if hybrid:
+                assert buffer.agent_advantages is not None
+                valid_mask = buffer.drone_mask.unsqueeze(0).expand_as(buffer.agent_advantages)
+                if valid_mask.any().item():
+                    valid_vals = buffer.agent_advantages[valid_mask]
+                    mean_a = valid_vals.mean()
+                    std_a = valid_vals.std(unbiased=False)
+                    buffer.agent_advantages.copy_(
+                        torch.where(
+                            valid_mask,
+                            (buffer.agent_advantages - mean_a) / (std_a + 1e-8),
+                            torch.zeros_like(buffer.agent_advantages),
+                        )
+                    )
+                else:
+                    buffer.agent_advantages.zero_()
+            if constrained:
+                assert buffer.cost_advantages is not None
+                c_adv = buffer.cost_advantages
+                c_std = c_adv.std(unbiased=False)
+                if float(c_std) > 1e-8:
+                    buffer.cost_advantages.copy_((c_adv - c_adv.mean()) / (c_std + 1e-8))
+                else:
+                    buffer.cost_advantages.copy_(c_adv - c_adv.mean())
+        elif constrained:
+            assert buffer.cost_advantages is not None
+            buffer.cost_advantages.copy_(buffer.cost_advantages - buffer.cost_advantages.mean())
 
+        lam = self.lagrange_multiplier if constrained else 0.0
         for epoch in range(config.update_epochs):
             for batch in buffer.minibatches(minibatch_size):
                 mask = batch.observation["drone_mask"]
@@ -159,7 +232,9 @@ class PPOOptimizer:
                     dtype=self.amp_dtype,
                     enabled=self.amp_enabled,
                 ):
-                    mean, values = self.model.forward_values(batch.observation)
+                    mean, values, new_agent_values, new_cost_value = self.model.forward_extended(
+                        batch.observation
+                    )
                     new_value = values[:, 0]
                     short_loss = short_value_loss(values, batch)
                     distribution = self.model.distribution(mean)
@@ -173,9 +248,20 @@ class PPOOptimizer:
                     if float(approximate_kl.detach()) > config.target_kl:
                         stop_early = True
                         break
-                    expanded_advantage = batch.advantages[:, None]
-                    unclipped = -expanded_advantage * ratio
-                    clipped = -expanded_advantage * ratio.clamp(
+                    if hybrid:
+                        assert batch.agent_advantages is not None
+                        policy_advantage = (
+                            config.team_advantage_weight * batch.advantages[:, None]
+                            + config.agent_advantage_weight * batch.agent_advantages
+                        ) * mask_float
+                    else:
+                        policy_advantage = batch.advantages[:, None]
+                    if constrained and batch.cost_advantages is not None:
+                        policy_advantage = (
+                            policy_advantage - lam * batch.cost_advantages[:, None]
+                        ) / (1.0 + lam)
+                    unclipped = -policy_advantage * ratio
+                    clipped = -policy_advantage * ratio.clamp(
                         1.0 - config.clip_coefficient,
                         1.0 + config.clip_coefficient,
                     )
@@ -193,15 +279,63 @@ class PPOOptimizer:
                     value_loss = (
                         0.5 * torch.maximum(value_loss_unclipped, value_loss_clipped).mean()
                     )
+
+                    agent_value_loss = mean.new_zeros(())
+                    if hybrid:
+                        assert new_agent_values is not None
+                        assert batch.old_agent_values is not None
+                        assert batch.agent_returns is not None
+                        av_delta = new_agent_values - batch.old_agent_values
+                        clipped_av = batch.old_agent_values + av_delta.clamp(
+                            -config.value_clip_coefficient,
+                            config.value_clip_coefficient,
+                        )
+                        av_unclipped = (new_agent_values - batch.agent_returns).square()
+                        av_clipped = (clipped_av - batch.agent_returns).square()
+                        agent_value_loss = (
+                            0.5
+                            * (torch.maximum(av_unclipped, av_clipped) * mask_float).sum()
+                            / active_count
+                        )
+
+                    cost_value_loss = mean.new_zeros(())
+                    if (
+                        constrained
+                        and self.model.config.cost_critic
+                        and new_cost_value is not None
+                        and batch.old_cost_values is not None
+                        and batch.cost_returns is not None
+                    ):
+                        cv_delta = new_cost_value - batch.old_cost_values
+                        clipped_cv = batch.old_cost_values + cv_delta.clamp(
+                            -config.value_clip_coefficient,
+                            config.value_clip_coefficient,
+                        )
+                        cv_unclipped = (new_cost_value - batch.cost_returns).square()
+                        cv_clipped = (clipped_cv - batch.cost_returns).square()
+                        cost_value_loss = (
+                            0.5 * torch.maximum(cv_unclipped, cv_clipped).mean()
+                        )
+
                     imitation_loss = mean.new_zeros(())
                     if imitation_coefficient:
                         imitation_loss = action_imitation_loss(
                             self.model, mean, batch.teacher_actions, mask_float, active_count
                         )
+                    agent_v_term = (
+                        config.agent_value_loss_coefficient * agent_value_loss if hybrid else 0.0
+                    )
+                    cost_v_term = (
+                        config.cost_value_loss_coefficient * cost_value_loss
+                        if constrained and self.model.config.cost_critic
+                        else 0.0
+                    )
                     loss = (
                         policy_loss
                         + config.value_loss_coefficient * value_loss
                         + config.auxiliary_coefficient * short_loss
+                        + agent_v_term
+                        + cost_v_term
                         - config.entropy_coefficient * entropy_mean
                         + imitation_coefficient * imitation_loss
                     )
@@ -225,6 +359,8 @@ class PPOOptimizer:
                 totals["policy"] += float(policy_loss.detach())
                 totals["value"] += float(value_loss.detach())
                 totals["short"] += float(short_loss.detach())
+                totals["agent_value"] += float(agent_value_loss.detach())
+                totals["cost_value"] += float(cost_value_loss.detach())
                 totals["entropy"] += float(entropy_mean.detach())
                 totals["kl"] += float(approximate_kl.detach())
                 totals["clip"] += float(clip_fraction.detach())
@@ -234,6 +370,22 @@ class PPOOptimizer:
             epochs_completed = epoch + 1
             if stop_early:
                 break
+
+        self.model.invalidate_map_cache()
+        mean_safety_cost = 0.0
+        if constrained and buffer.costs is not None:
+            mean_safety_cost = (
+                float(observed_episode_cost)
+                if observed_episode_cost is not None
+                else float(buffer.costs.sum(dim=0).mean().item())
+            )
+            updated_lam = self.lagrange_multiplier + config.lagrange_learning_rate * (
+                mean_safety_cost - config.cost_limit
+            )
+            self.lagrange_multiplier = min(
+                config.lagrange_multiplier_max, max(0.0, float(updated_lam))
+            )
+
         divisor = max(1, updates)
         return PPOUpdateMetrics(
             policy_loss=totals["policy"] / divisor,
@@ -247,6 +399,10 @@ class PPOOptimizer:
             optimizer_steps=updates,
             imitation_loss=totals["imitation"] / divisor,
             short_value_loss=totals["short"] / divisor,
+            agent_value_loss=totals["agent_value"] / divisor,
+            cost_value_loss=totals["cost_value"] / divisor,
+            mean_safety_cost=mean_safety_cost,
+            lagrange_multiplier=self.lagrange_multiplier,
         )
 
     @torch.no_grad()
@@ -285,12 +441,15 @@ class PPOOptimizer:
         return {
             "optimizer": self.optimizer.state_dict(),
             "scaler": self.scaler.state_dict(),
+            "lagrange_multiplier": self.lagrange_multiplier,
         }
 
     def load_state_dict(self, state: dict[str, object]) -> None:
         self.optimizer.load_state_dict(state["optimizer"])
         if state.get("scaler"):
             self.scaler.load_state_dict(state["scaler"])
+        if "lagrange_multiplier" in state:
+            self.lagrange_multiplier = float(state["lagrange_multiplier"])
 
 
 def action_imitation_loss(

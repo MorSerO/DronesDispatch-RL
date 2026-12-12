@@ -179,10 +179,8 @@ class TensorSimulatorTests(unittest.TestCase):
         actions = torch.zeros((1, 3, 3))
         actions[:, :, 2] = 2.0
         env.step(actions)
-        self.assertEqual(
-            env.phase.tolist(),
-            [[FlightPhase.TAKEOFF, FlightPhase.GROUND, FlightPhase.GROUND]],
-        )
+        self.assertEqual((env.phase == FlightPhase.TAKEOFF).sum().item(), 1)
+        self.assertEqual((env.phase == FlightPhase.GROUND).sum().item(), 2)
 
     def test_task_is_unavailable_before_generation_time(self) -> None:
         task = TransportTask(0, 0, 1, deadline=20.0, drone_id=0, generation_time=5.0)

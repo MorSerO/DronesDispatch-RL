@@ -38,12 +38,15 @@ Large。自定义实验或旧权重可改用 `--config 文件路径`，不同时
 - 向量化 4 通道地图观测：建筑占据、高度、起降点热力图、禁飞区掩码。
 - RL 协议：观测 `[B,4,64,64] + [B,N,22]`，动作 `[B,N,3]`，并支持可变机队 mask。
 - L0 质点运动学 + L1 航向、水平/垂直加速度限幅；云脑连续控制等待、起飞、飞行和降落。
-- 建筑、机间、地面、边界、高度和禁飞区检测，以及安全间隔事件。
+- 建筑、机间、地面、边界、高度和禁飞区**连续碰撞检测（CCD）**，在物理步 `[p_0, p_1]` 内精确求机间水平/垂直重叠区间、3D 建筑 AABB slab 交集与 2D 禁飞区多边形线段相交，并区分实体碰撞与安全间隔违规。
+- 公平容量仲裁：所有已释放队首任务对策略可见；仅当实际起飞申请超出并发上限 `max_active_tasks` 时，按策略输出的爬升率 `v_z`（与数组顺序/机号/优先级无关的 64 位确定性哈希破平）仲裁，并分别计时未释放等待、容量阻塞、策略主动等待与实际离地时刻。
+- 可独立开关的连续安全间隔与禁飞区边界风险代价（默认关闭以保持原奖励完全一致），以及去重的机对事件数与违规时长统计。
+- 严格区分真实任务终止（`terminated`）与外部时间步截断（`truncated`）：真实终止清零后继估值，外部截断使用自动重置前末观测做 bootstrap，两者均阻断跨回合 GAE 与截断后的短期辅助目标。
+- 可选逐机信用分配（`model.per_agent_critic`、`ppo.credit_assignment_mode: hybrid`）、原始几何高分辨率局部观测（`local_obs_grid_size`）、无梯度推理/采样 CNN 特征缓存（`cache_map_features`）、可设种子风场/动力学/纯观测噪声扰动（`PerturbationConfig`）与拉格朗日安全约束 PPO（`cost_constraint_enabled`）。所有新增项默认关闭，完全兼容旧配置、旧断点及 Small/Large 精确参数量。
 - 随机/固定频率任务流、手动任务、任务链、生成/截止时间、递增逾期惩罚和 KPI。
-- 规则式控制器：直飞、分层升降、建筑/禁飞区前视和局部机间避让。
-- 2D 实时 Viewer：高度颜色、航向、轨迹、任务连线、KPI 和单机点选。
-- 2D 地图/任务编辑器、JSON 轨迹录制和回放。
-- 完整场景编辑器：地图、无人机初始起降点、任务链、生成/截止时间、载荷和优先级。
+- 规则式控制器（`RuleBasedController`）、A* + 3D CPA 时空避碰规划基线（`SpatioTemporalPlannerController`）以及仅用于对照实验的固定起飞包装器（`FixedLaunchControlWrapper`）。
+- 2D 实时 Viewer、地图/任务编辑器、JSON 轨迹录制、单策略回放以及同场景双策略同步回放（`dronesim-compare-replay`）。
+- 隔离训练/验证/测试划分及场景 SHA-256 哈希、带显式分母和零样本处理的完整指标套件、纯行为克隆（BC）/ 严格 IPPO 与等预算消融配置（`configs/ablation_*.yaml`、`examples/run_comparison.py`）。
 - Headless 批量运行；运动学、碰撞、任务和观测均保持在同一 PyTorch device。
 - Small / Large 两种规模的地图 CNN + 机队 Transformer actor-critic。
 - GPU PPO：GAE、裁剪策略/价值损失、KL 提前停止、梯度裁剪、BF16/FP16 混合精度。
@@ -719,34 +722,48 @@ actions.shape == [num_envs, max_drones, 3]
 初始化/换图时栅格化并缓存，`step()` 只推进动态状态。环境奖励已包含进度、完成、碰撞、
 约束、能耗和递增逾期代价，并已由上面的 PPO 训练器使用。
 
-## 轨迹录制与回放
+## 轨迹录制、单策略回放与双策略同步回放
 
-启动 Viewer 时传入 `--record`，退出时会保存：
+启动 Viewer 时传入 `--record`，退出时会保存真实 JSON 轨迹：
 
-```powershell
-.\.venv\Scripts\python.exe examples\run_viewer.py --record artifacts\recordings\demo.json
-.\.venv\Scripts\dronesim-replay.exe artifacts\recordings\demo.json --speed 4
+```bash
+python examples/run_viewer.py --record artifacts/recordings/demo.json
+dronesim-replay artifacts/recordings/demo.json --speed 4
 ```
+
+基于同场景两份真实 JSON 轨迹做双策略同步对比回放（或无头导出关键帧 PNG）：
+
+```bash
+dronesim-compare-replay recording_a.json recording_b.json --label-a rule --label-b planner
+dronesim-compare-replay recording_a.json recording_b.json --save-png artifacts/compare.png
+```
+
+在隔离的 `test` 划分上对比规则基线、时空避碰规划基线、固定起飞对照与已训练断点，并保存场景 SHA-256 哈希和带显式分母的完整指标：
+
+```bash
+python examples/run_comparison.py --stage 3 --split test --episodes 16 --include-fixed-launch-control --output artifacts/comparison_c3.json
+```
+
+> 注：本仓库未内置已收敛的 20M/400M 完整训练权重；多种子对比与消融结果需使用 `configs/ablation_*.yaml` 完成正式训练后报告。
 
 ## 测试
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\ruff.exe check .
+```bash
+python -m pytest -q
+ruff check .
 ```
 
-测试覆盖地图/任务 JSON、确定性生成、可达性、运动学限幅、任务闭环、碰撞终止、
-CPU/CUDA 并行、RGB 渲染、录制回放、模型形状/参数量、GAE 与 PPO 更新。
+测试覆盖地图/任务 JSON、确定性生成、可达性、连续碰撞检测（CCD）、公平容量仲裁与等待计时、连续安全风险代价、真实终止与外部截断 bootstrap、逐机信用分配、原始几何局部观测、无梯度 CNN 缓存、扰动鲁棒性、动作空间数学性质、时空规划基线、双策略同步回放及 CPU/CUDA 训练路径。
 
 ## 目录
 
 ```text
-src/dronesim/maps/       地图模型、生成、存取、可达性与张量化
-src/dronesim/sim/        场景、任务、运动学、碰撞、事件、KPI 和规则式基线
-src/dronesim/viewer/     实时 Viewer、编辑器、录制回放和交互应用
+src/dronesim/maps/       地图模型、生成、存取、可达性、张量化与原始几何局部采样
+src/dronesim/sim/        场景、任务、运动学、连续碰撞、风险代价、规则基线与时空规划器
+src/dronesim/viewer/     实时 Viewer、编辑器、轨迹录制、单策略与双策略同步回放
 src/dronesim/rl/         RL 环境协议、动作校验、观测构建
-src/dronesim/training/   Transformer 模型、rollout buffer、GAE、PPO、课程与训练器
-configs/                 仿真默认配置、Small 和 Large 预设及旧版兼容配置
-examples/                Viewer、编辑器、Headless、训练、回放和加速检查入口
-tests/                   地图、仿真、张量、Viewer、CUDA 与训练组件测试
+src/dronesim/training/   Transformer 模型、GAE、PPO/PPO-Lag、课程、行为实验与评测套件
+configs/                 默认配置、Small/Large 预设及等预算消融配置（ablation_*.yaml）
+examples/                Viewer、编辑器、Headless、多策略对比、训练与回放入口
+tests/                   仿真、CCD、容量仲裁、安全代价、截断、逐机信用、Phase 2/3 测试
 ```

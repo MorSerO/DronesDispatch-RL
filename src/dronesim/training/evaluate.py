@@ -62,12 +62,23 @@ def evaluate_checkpoint(
             raise ValueError("stage index out of range")
         stage = config.curriculum[selected_stage]
         stage_name = stage.name
-        env = build_curriculum_env(stage, num_envs, seed, resolved_device)
+        env = build_curriculum_env(
+            stage,
+            num_envs,
+            seed,
+            resolved_device,
+            local_obs_grid_size=config.model.local_obs_grid_size,
+            local_obs_radius_m=config.model.local_obs_radius_m,
+        )
     else:
         scenario = load_scenario(scenario_path)
         last_deadline = max((task.deadline for task in scenario.tasks), default=900.0)
         duration = episode_seconds or max(1200.0, last_deadline + 300.0)
-        simulator_config = SimulatorConfig(max_episode_steps=math.ceil(duration / 0.1))
+        simulator_config = SimulatorConfig(
+            max_episode_steps=math.ceil(duration / 0.1),
+            local_obs_grid_size=config.model.local_obs_grid_size,
+            local_obs_radius_m=config.model.local_obs_radius_m,
+        )
         env = TensorDroneEnv(
             [scenario] * num_envs,
             config=simulator_config,
@@ -145,7 +156,14 @@ def evaluate_checkpoint(
                 count = min(num_envs, episodes - len(episode_returns))
                 batch_seed = seed + len(episode_returns) * 1009
                 if scenario_path is None:
-                    env = build_curriculum_env(stage, count, batch_seed, resolved_device)
+                    env = build_curriculum_env(
+                        stage,
+                        count,
+                        batch_seed,
+                        resolved_device,
+                        local_obs_grid_size=config.model.local_obs_grid_size,
+                        local_obs_radius_m=config.model.local_obs_radius_m,
+                    )
                 else:
                     env = TensorDroneEnv(
                         [scenario] * count, config=simulator_config, device=resolved_device

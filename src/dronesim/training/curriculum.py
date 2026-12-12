@@ -9,7 +9,7 @@ from dataclasses import replace
 import torch
 
 from dronesim.maps import MapBounds, RandomMapConfig, generate_random_map
-from dronesim.sim.config import SimulatorConfig
+from dronesim.sim.config import PerturbationConfig, RewardConfig, SimulatorConfig
 from dronesim.sim.env import TensorDroneEnv
 from dronesim.sim.scenario import generate_scenario
 from dronesim.sim.tasks import TaskStreamConfig
@@ -21,6 +21,11 @@ def build_curriculum_env(
     num_envs: int,
     seed: int,
     device: str | torch.device,
+    *,
+    local_obs_grid_size: int = 0,
+    local_obs_radius_m: float = 50.0,
+    perturbation: PerturbationConfig | None = None,
+    reward: RewardConfig | None = None,
 ) -> TensorDroneEnv:
     scenarios = []
     building_min = max(6.0, stage.map_size * 0.018)
@@ -74,5 +79,11 @@ def build_curriculum_env(
             )
             scenario = replace(scenario, tasks=tasks)
         scenarios.append(scenario)
-    simulator_config = SimulatorConfig(max_episode_steps=math.ceil(stage.episode_seconds / 0.1))
+    simulator_config = SimulatorConfig(
+        max_episode_steps=math.ceil(stage.episode_seconds / 0.1),
+        local_obs_grid_size=local_obs_grid_size,
+        local_obs_radius_m=local_obs_radius_m,
+        perturbation=perturbation or PerturbationConfig(),
+        reward=reward or RewardConfig(),
+    )
     return TensorDroneEnv(scenarios, config=simulator_config, device=device)

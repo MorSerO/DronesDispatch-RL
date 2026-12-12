@@ -28,44 +28,48 @@ dronesim-behavior artifacts/training/small/checkpoints/final.pt --size small --s
 
 Small 有 1,776,028 个参数，Large 有 22,652,896 个参数。地图 CNN 输出最多 8×8 个空间单元。每个单元叠加归一化的二维中心坐标投影。各机用自身状态查询这些单元，随后聚合机间信息，再进入原有机队 Transformer。机间关系模块的每个注意力头都学习一个加性偏置，输入为归一化位置差、速度差、剩余时限差和归一化三维距离。距离使用归一化坐标，不能当作物理米数。补位机不会参与有效机的注意力。
 
-|试验|配置项|复现实验时的控制变量|
+|试验|配置项 / 预设|复现实验时的控制变量|
 |---|---|---|
 |空间分辨率|`model.map_token_grid` 取 1、4、8|1 使用全局池化并关闭地图交叉注意力。4 和 8 分别使用 16 和 64 个单元|
-|机间交互|`model.relation_attention` 取 true 或 false|关闭整个附加关系注意力层，保留原机队 Transformer|
-|短期预测|`model.auxiliary_horizon` 取 50 或 0|0 关闭辅助输出，保持主价值学习不变|
+|机间交互|`model.relation_attention` 与 `model.independent_agents`|`relation_attention=false` 保留原机队 Transformer；`independent_agents=true`（`configs/ablation_small_ippo.yaml`）阻断跨机注意力实现严格 IPPO|
+|短期预测|`model.auxiliary_horizon` 取 50 或 0|0 关闭辅助输出（`configs/ablation_small_no_short_aux.yaml`），保持主价值学习不变|
 |长期信用分配|`ppo.gae_lambda` 取 0.997 或 0.98|保持 gamma 为 0.9995 和相同的 rollout 步数|
+|团队 vs 混合逐机信用|`ppo.credit_assignment_mode` 取 `team` 或 `hybrid`|等预算对照见 `configs/ablation_small_team.yaml` 与 `configs/ablation_small_hybrid.yaml`；不预设哪种更优|
+|高分辨率局部感知|`model.local_obs_grid_size`（如 16）、`local_obs_radius_m`|直接从原始建筑/禁飞区几何采样 `[B,N,4,G,G]`，见 `configs/ablation_small_local_obs.yaml`|
+|拉格朗日安全约束|`model.cost_critic` 与 `ppo.cost_constraint_enabled`|独立约束 PPO 实验（`configs/ablation_small_constrained.yaml`），报告安全代价预算与效率权衡，不承诺零碰撞|
+|Small vs Large 规模效应|`configs/ablation_large_matched_small_curriculum.yaml`|与 `configs/ablation_small_team.yaml` 共享完全一致的 C0–C3 课程与 20M 预算|
 |时限变化|从 C2 开始的 `min_deadline_fraction` 取 0.5 或 1|每条任务链独立抽取一个介于该值与 1 之间的系数，缩放生成到截止之间的时长，不改变航线、载荷和优先级|
 
-主价值使用 GAE，PPO 的策略优势只来自主价值。辅助输出预测从当前动作开始未来 50 步（5 秒）内经过 reward_scale 缩放的未折扣回报之和，在首次终止时截断。未终止且剩余样本不足的 rollout 尾部不计入辅助损失。辅助步数不能超过 rollout 长度。PPO 中按 `ppo.auxiliary_coefficient` 加权辅助均方损失，日志 `short_value_loss` 记录加权前的半均方误差。价值预热时仍冻结共享表征。该模型没有跨步循环记忆。
+主价值使用 GAE，团队模式下 PPO 的策略优势只来自主价值；启用 `hybrid` 逐机信用分配后，优势为 `team_advantage_weight * A_team + agent_advantage_weight * A_agent`（两者分别在有效机掩码上归一化，个体碰撞/违规与因事故导致的未完成处罚仅归因于对应故障机）。辅助输出预测从当前动作开始未来 50 步（5 秒）内经过 reward_scale 缩放的未折扣回报之和，在真实终止（`terminated`）时截断，并在外部时间限制截断（`truncated`）覆盖窗口时自动屏蔽，避免截断边界污染辅助目标。外部截断对主价值、逐机价值和代价价值统一使用自动重置前的末状态估值做 bootstrap，同时阻断跨回合 GAE。价值预热时仍冻结共享表征。该模型没有跨步循环记忆。
 
-每个消融条件复制一份 YAML，设置独立的 `run_dir`，重新训练。建议至少使用 3 个训练种子、同一组独立评测场景，按种子报告差值和波动。Small 与 Large 默认的训练预算和课程不同。要单独验证模型规模的影响，复制 `configs/train_small.yaml`，仅将其中的 `model` 替换成 `configs/train_large.yaml` 的 `model`，更改 `run_dir`。将该副本作为 `--config` 传给训练和评测命令，在相同课程、训练预算、场景和种子下对比。
+无梯度采样/推理阶段可开启 `model.cache_map_features=true` 缓存静态地图 CNN 特征（自动校验张量对象、张量版本、编码器参数版本与 AMP dtype，并在梯度开启、换图或参数更新时自动失效）。
 
-## 两种评测回答不同的问题
+每个重新训练的消融条件使用独立的 YAML 和 `run_dir`；推理时输入屏蔽（`no_map`、`no_peers`、机号置换、优先级/截止时间互换）与重新训练消融在报告中严格区分（`ablation_type`）。正式实验建议至少使用 3 个独立训练种子、同一组隔离测试场景（保存 SHA-256 哈希），并使用 `dronesim.training.benchmark_suite.paired_difference_ci` 报告配对差值与 95% 置信区间。当前仓库未包含已跑完的 20M/400M 多种子正式训练结果，相关数值结论待长训验证。
 
-### 完整课程任务
+## 公平容量仲裁、安全风险与扰动开关
 
-`dronesim-evaluate` 按课程执行任务链。默认评测种子改为 5,000,043，避开原默认 C0 学生验证场景的 1,000,042。各场景种子步长为 1009。自定义种子时需自行保持训练、选模、行为探索和最终测试场景互斥。
+- **公平容量仲裁**：`_task_valid()` 对所有已释放的队首任务开放，不再按机号顺序屏蔽高编号机。仅当同一物理步内实际申请起飞（`v_z > 0.05`）的无人机数量超过剩余 `max_active_tasks` 名额时，才按策略输出的爬升率 `v_z` 仲裁；完全平局使用与数组顺序和任务优先级无关的 64 位 SplitMix 哈希可复现破平。环境分别累计 `unreleased_wait_time`、`capacity_blocked_time`、`policy_wait_time` 与首次/末次离地时刻，容量阻塞期间不计入停滞惩罚。
+- **连续安全风险代价**（`RewardConfig`，默认关闭）：`separation_risk_enabled`（默认权重 `1.0`、触发裕度 `separation_risk_margin_m=5.0m`）在物理步最近点按柱面归一化风险 `(1-ρ_h)(1-ρ_z) * weight * dt` 计费，每无序机对各分担 `0.5`，并在已发生硬碰撞时抑制；`no_fly_risk_enabled`（默认权重 `2.0`、触发裕度 `no_fly_risk_margin_m=15.0m`）在距禁飞多边形边 `0..margin` 米内线性计费并在硬越界时抑制，避免重复计费。
+- **物理与观测扰动**（`PerturbationConfig`，默认关闭）：支持可设种子的常风/阵风位移（作用在 CCD 之前的真实物理轨迹）、动力学缩放系数以及仅作用于观测（含局部观测采样）而不改变物理真值的定位/测速噪声。
+- **动作空间说明**：保留未约束三维高斯动作与固定 `tanh`+仿射物理映射（以及 `179° -> -179°` 的最短角差包装）。固定双射的雅可比行列式在 PPO 概率比与 KL 中精确抵消；日志中的 `entropy` 为原始高斯微分熵，与饱和后的物理动作熵不同，解读时需结合三轴 `action_std` 判断。
 
-- `mean_success_rate` 是场景任务完成率的均值。`on_time_rate` 将按时送达数除以全部任务数后按场景平均。
-- `deadline_miss_rate` 包含排在当前任务后、已过期且未完成的任务，每单只记一次。提前失败时未到期的任务不算逾期。逐步逾期奖励仍针对当前任务。
-- `separation_violation_rate`、`no_fly_violation_rate`、`energy_depletion_rate` 分别统计曾发生相应事件的场景占比。
-- `safe_on_time_fleet_rate` 要求至少一单、全队按时送完、未发生碰撞、越界、超高、禁飞区违规、安全间隔违规或电量耗尽。着陆沿用当前仿真器的接地条件，未验证实机接地速度约束。
+## 评测、基线对比与同步回放
 
-### 同场景行为实验
+### 1. 隔离划分与完整指标套件
 
-`dronesim-behavior` 为每种机队规模构造同一组地图，每机一单，全在 0 秒释放，并发名额等于机数。地图起降点数为课程设定与最大机数加一的较大值。比较不同模型时保持 `--fleets`、课程和种子相同，改变最大机数可能改变地图。每个规模的 `--episodes` 个种子会分别运行以下八组。默认行为种子为 6,000,043。
+`dronesim.training.benchmark_suite` 与 `examples/run_comparison.py` 使用互斥种子段隔离 `train`（`42`）、`val`（`3,000,043`）与 `test`（`5,000,043`），并将全部测试场景的规范化 SHA-256 哈希写入输出 JSON。单次对比可在相同任务链、相同地图与 10 Hz 控制频率下评测：
 
-|组别|干预|
-|---|---|
-|control|统一优先级 1，统一使用课程单程截止时间|
-|deadline_0、deadline_1|分别只将 0 号或 1 号机的截止时间减半|
-|priority_0、priority_1|分别只将 0 号或 1 号机的任务优先级提高到 3|
-|shared_pad|所有无人机送往同一未被用作起点的起降点|
-|no_map|只在推理时将地图栅格置零，保留本机目标相对位置|
-|no_peers|每架机单独调用同一策略，实际环境中仍有其他飞机|
+- 规则策略 `RuleBasedController`
+- 时空避碰规划基线 `SpatioTemporalPlannerController`（A* 障碍绕行 + 3D CPA 冲突消解）
+- 仅用于对照的固定错峰起飞包装器 `FixedLaunchControlWrapper`（严禁进入正式学生训练或学生决策）
+- 纯行为克隆（`train_bc_baseline`）、严格 IPPO、团队 PPO、混合奖励 PPO 等模型断点
 
-最后两组用来检查对输入信息的敏感性。分布外输入可能造成退化，不能替代移除模块后重新训练的消融实验。共享起降点实验也改变了航线长度，解读时应考虑这一因素。
+评测输出显式记录所有分母与零样本处理（如零飞行小时下 `collisions_per_1000_flight_hours=null`、零送达下 `energy_per_delivered_task=null`）：任务完成率、以全部任务为分母的按时率、安全按时完成率、每千飞行小时碰撞数、间隔违规时长与机对事件数、禁飞违规率、平均与 P95 等待时间（及三类等待拆分）、未起飞比例、吞吐量、单位送达能耗、CPU/GPU 推理平均与 P95 延迟。
 
-JSON 中的 `episodes` 按机号记录起飞决策时刻、接地时刻、平均空中高度等，未发生的动作记为 null。起飞时间取动作发出的步首，到达取接地的步末。`separation_s` 是存在任意机对间隔违规的累计仿真秒数。若机队因事故提前终止，其他机的起飞和到达时间也可能缺失。
+### 2. 同场景配对行为实验
 
-`summary` 按机数汇总。平均起飞时间只计已起飞的飞机，应同时看未起飞占比。配对分析按种子对齐，只有两次互换中前两架均起飞的场景才计入，并报告排除数量。`mean_advance_s` 将每架机在未获优先时的起飞时间减去获优先时的起飞时间，然后取两机和各场景的均值。正值代表平均提前。`urgent_first_both_rate` 表示互换前后紧急任务均严格先于另一架起飞的完整配对比例，同时起飞不算。没有完整配对时两个指标均为 null。提前起飞本身无法证明运输效率或安全性提升，还须检查按时送达和冲突指标。
+`dronesim-behavior` 保留原有八组行为实验（`control`、`deadline_0/1`、`priority_0/1`、`shared_pad`、`no_map`、`no_peers`），并支持追加 `--include-capacity` 增加 5 组带并发容量约束的配对实验（`cap_control`、`cap_deadline_0/1`、`cap_priority_0/1`，汇总于 `summary[N]["paired_capacity"]`）。JSON 中的 `episodes` 同时记录每机的 `unreleased_wait_s`、`capacity_blocked_s` 和 `policy_wait_s`。
+
+### 3. 双策略同步回放
+
+使用 `dronesim.viewer.compare_replay.record_dual_policy_comparison` 为同一场景录制两份真实 JSON 轨迹后，可通过 `dronesim-compare-replay rec_a.json rec_b.json`（或 `--save-png out.png`）在同步时间轴上并排对比两种策略的真实轨迹、完成数、碰撞数、间隔违规时长、能耗与等待时间。注意：任何后续注意力权重可视化均不得作为因果证据。

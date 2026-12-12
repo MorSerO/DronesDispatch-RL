@@ -316,6 +316,11 @@ def behavior_main() -> None:
     parser.add_argument("--num-envs", type=int, default=16)
     parser.add_argument("--seed", type=int, default=6_000_043)
     parser.add_argument("--device")
+    parser.add_argument(
+        "--include-capacity",
+        action="store_true",
+        help="also run capacity-constrained paired experiments",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     config = load_training_config(_config_path(args))
@@ -324,7 +329,15 @@ def behavior_main() -> None:
     device = _resolve_device(args.device or config.device)
     policy = CheckpointController(config, args.checkpoint, device)
     stage = config.curriculum[args.stage]
-    rows = study(policy.model, stage, args.fleets, args.episodes, args.num_envs, args.seed)
+    rows = study(
+        policy.model,
+        stage,
+        args.fleets,
+        args.episodes,
+        args.num_envs,
+        args.seed,
+        include_capacity=args.include_capacity,
+    )
     result = {
         "checkpoint": str(args.checkpoint), "stage": asdict(stage), "model": asdict(config.model),
         "seed": args.seed, "fleets": args.fleets, "summary": summarize(rows), "episodes": rows,
@@ -334,3 +347,54 @@ def behavior_main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
     print(json.dumps(result["summary"], indent=2))
+
+
+def compare_replay_main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Synchronized side-by-side replay of two real JSON recordings"
+    )
+    parser.add_argument("recording_a", type=Path)
+    parser.add_argument("recording_b", type=Path)
+    parser.add_argument("--label-a", default=None)
+    parser.add_argument("--label-b", default=None)
+    parser.add_argument("--speed", type=float, default=1.0)
+    parser.add_argument(
+        "--save-png",
+        type=Path,
+        default=None,
+        help="save a single synchronized keyframe PNG headlessly instead of opening a window",
+    )
+    parser.add_argument("--timestamp", type=float, default=None)
+    args = parser.parse_args()
+    if args.save_png is None:
+        _configure_gui_backend()
+    else:
+        import matplotlib
+
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from dronesim.viewer.compare_replay import load_dual_replay
+
+    viewer = load_dual_replay(
+        args.recording_a, args.recording_b, label_a=args.label_a, label_b=args.label_b
+    )
+    try:
+        timeline = viewer.timeline
+        if args.save_png is not None:
+            ts = timeline[-1] if args.timestamp is None else float(args.timestamp)
+            out = viewer.save_keyframe_png(ts, args.save_png)
+            print(f"saved_keyframe={out} timestamp={ts:.2f}s")
+            return
+        plt.show(block=False)
+        prev_t = None
+        for ts in timeline:
+            if not plt.fignum_exists(viewer.figure.number):
+                break
+            viewer.draw_at_time(ts, mode="human")
+            if prev_t is not None:
+                plt.pause(max(0.001, (ts - prev_t) / max(args.speed, 1e-3)))
+            prev_t = ts
+        plt.show()
+    finally:
+        viewer.close()

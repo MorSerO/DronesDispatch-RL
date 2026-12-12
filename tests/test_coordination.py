@@ -82,7 +82,7 @@ def test_short_horizon_must_fit():
 
 def test_training_with_both_value_targets_and_resume(tmp_path):
     c = research()
-    stage = replace(c.curriculum[3], episode_seconds=0.2)
+    stage = replace(c.curriculum[3], episode_seconds=0.4)
     c = replace(
         c,
         run_dir=str(tmp_path),

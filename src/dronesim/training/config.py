@@ -27,6 +27,12 @@ class ModelConfig:
     map_token_grid: int = 1
     relation_attention: bool = False
     auxiliary_horizon: int = 0
+    per_agent_critic: bool = False
+    local_obs_grid_size: int = 0
+    local_obs_radius_m: float = 50.0
+    cache_map_features: bool = False
+    cost_critic: bool = False
+    independent_agents: bool = False
 
     def __post_init__(self) -> None:
         if type(self.map_token_grid) is not int or self.map_token_grid not in (1, 4, 8):
@@ -35,6 +41,20 @@ class ModelConfig:
             raise ValueError("relation_attention requires the 22-feature drone schema")
         if not isinstance(self.relation_attention, bool):
             raise ValueError("relation_attention must be boolean")
+        if not isinstance(self.per_agent_critic, bool):
+            raise ValueError("per_agent_critic must be boolean")
+        if not isinstance(self.cache_map_features, bool):
+            raise ValueError("cache_map_features must be boolean")
+        if not isinstance(self.cost_critic, bool):
+            raise ValueError("cost_critic must be boolean")
+        if not isinstance(self.independent_agents, bool):
+            raise ValueError("independent_agents must be boolean")
+        if self.independent_agents and self.relation_attention:
+            raise ValueError("independent_agents cannot be combined with relation_attention=True")
+        if type(self.local_obs_grid_size) is not int or self.local_obs_grid_size < 0:
+            raise ValueError("local_obs_grid_size must be a nonnegative integer")
+        if self.local_obs_radius_m <= 0.0:
+            raise ValueError("local_obs_radius_m must be positive")
         if type(self.auxiliary_horizon) is not int or self.auxiliary_horizon < 0:
             raise ValueError("auxiliary_horizon must be a nonnegative step count")
         if self.d_model % self.num_heads:
@@ -94,6 +114,16 @@ class PPOConfig:
     checkpoint_interval_steps: int = 5_000_000
     log_interval_updates: int = 1
     auxiliary_coefficient: float = 0.1
+    credit_assignment_mode: str = "team"
+    team_advantage_weight: float = 0.5
+    agent_advantage_weight: float = 0.5
+    agent_value_loss_coefficient: float = 0.5
+    cost_constraint_enabled: bool = False
+    cost_limit: float = 0.1
+    lagrange_multiplier_init: float = 0.1
+    lagrange_learning_rate: float = 0.05
+    lagrange_multiplier_max: float = 10.0
+    cost_value_loss_coefficient: float = 0.5
 
     def __post_init__(self) -> None:
         if (
@@ -112,6 +142,29 @@ class PPOConfig:
             raise ValueError("reward_scale must be positive")
         if self.amp_dtype not in ("float16", "bfloat16"):
             raise ValueError("amp_dtype must be float16 or bfloat16")
+        if self.credit_assignment_mode not in ("team", "hybrid"):
+            raise ValueError("credit_assignment_mode must be 'team' or 'hybrid'")
+        if (
+            self.team_advantage_weight < 0
+            or self.agent_advantage_weight < 0
+            or self.agent_value_loss_coefficient < 0
+        ):
+            raise ValueError("credit assignment weights cannot be negative")
+        if (
+            self.credit_assignment_mode == "hybrid"
+            and self.team_advantage_weight + self.agent_advantage_weight <= 0
+        ):
+            raise ValueError(
+                "hybrid mode requires positive team_advantage_weight + agent_advantage_weight"
+            )
+        if (
+            self.cost_limit < 0
+            or self.lagrange_multiplier_init < 0
+            or self.lagrange_learning_rate < 0
+            or self.lagrange_multiplier_max < 0
+            or self.cost_value_loss_coefficient < 0
+        ):
+            raise ValueError("cost constraint hyperparameters cannot be negative")
         if (
             self.auxiliary_coefficient < 0
             or self.critic_warmup_updates < 0
@@ -205,6 +258,8 @@ class TrainingConfig:
             raise ValueError("num_envs and map_refresh_interval_steps must be positive")
         if self.model.auxiliary_horizon > self.ppo.rollout_steps:
             raise ValueError("auxiliary_horizon cannot exceed rollout_steps")
+        if self.ppo.credit_assignment_mode == "hybrid" and not self.model.per_agent_critic:
+            raise ValueError("hybrid credit assignment requires model.per_agent_critic=True")
         if not self.curriculum:
             raise ValueError("at least one curriculum stage is required")
         if self.evaluation_interval_steps <= 0 or self.evaluation_num_envs <= 0:

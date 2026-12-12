@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Protocol, TypedDict, runtime_checkable
+from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
 
 from torch import Tensor
 
@@ -17,6 +17,7 @@ class BatchedObservation(TypedDict):
     map_feat: Tensor  # [B, 4, 64, 64]
     drones: Tensor  # [B, N, 22]
     drone_mask: Tensor  # [B, N], permits variable fleet sizes without shape churn
+    local_map: NotRequired[Tensor]  # [B, N, 4, G, G], optional egocentric local patch
 
 
 @runtime_checkable

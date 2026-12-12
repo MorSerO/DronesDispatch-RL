@@ -24,6 +24,14 @@ VARIANTS = (
     "no_peers",
 )
 
+CAPACITY_VARIANTS = (
+    "cap_control",
+    "cap_deadline_0",
+    "cap_deadline_1",
+    "cap_priority_0",
+    "cap_priority_1",
+)
+
 
 def variants(base: FleetScenario, deadline: float) -> dict[str, FleetScenario]:
     """One released task per drone. Never gate launches by index in this study."""
@@ -44,10 +52,33 @@ def variants(base: FleetScenario, deadline: float) -> dict[str, FleetScenario]:
     return result
 
 
+def capacity_variants(
+    base: FleetScenario, deadline: float, max_active: int | None = None
+) -> dict[str, FleetScenario]:
+    """Paired capacity-constrained scenarios (default cap = max(1, n // 2))."""
+    n = len(base.drone_pad_ids)
+    if n < 2 or len(base.tasks) != n:
+        raise ValueError("expected at least two drones with one task each")
+    cap = max(1, n // 2) if max_active is None else max_active
+    if not 1 <= cap < n:
+        raise ValueError("capacity-constrained study requires 1 <= max_active < num_drones")
+    tasks = tuple(replace(task, priority=1, deadline=deadline) for task in base.tasks)
+    control = replace(base, tasks=tasks, max_active_tasks=cap)
+    result = {"cap_control": control}
+    for i in (0, 1):
+        for field, value in (("deadline", deadline / 2), ("priority", 3)):
+            changed = tuple(replace(t, **{field: value}) if t.drone_id == i else t for t in tasks)
+            result[f"cap_{field}_{i}"] = replace(control, tasks=changed)
+    return result
+
+
 def policy_actions(model: CloudBrainActorCritic, observation: dict, variant: str) -> torch.Tensor:
     """Hide information only at inference. Physics and other drones remain active."""
     if variant == "no_map":
-        observation = {**observation, "map_feat": torch.zeros_like(observation["map_feat"])}
+        updated = {**observation, "map_feat": torch.zeros_like(observation["map_feat"])}
+        if "local_map" in observation:
+            updated["local_map"] = torch.zeros_like(observation["local_map"])
+        observation = updated
     if variant == "no_peers":
         # Run the same policy on each singleton fleet (including the shared map).
         actions = []
@@ -57,6 +88,8 @@ def policy_actions(model: CloudBrainActorCritic, observation: dict, variant: str
                 "drones": observation["drones"][:, i : i + 1],
                 "drone_mask": observation["drone_mask"][:, i : i + 1],
             }
+            if "local_map" in observation:
+                single["local_map"] = observation["local_map"][:, i : i + 1]
             actions.append(model.act(single, deterministic=True)[0])
         return torch.cat(actions, dim=1)
     return model.act(observation, deterministic=True)[0]
@@ -106,8 +139,12 @@ def _run(
                 "variant": variant,
                 "seed": seed + i * 1009,
                 "drones": env.max_drones,
+                "max_active_tasks": scenario.max_active_tasks,
                 "launch_s": start,
                 "arrival_s": end,
+                "unreleased_wait_s": [round(x, 5) for x in env.unreleased_wait_time[i].tolist()],
+                "capacity_blocked_s": [round(x, 5) for x in env.capacity_blocked_time[i].tolist()],
+                "policy_wait_s": [round(x, 5) for x in env.policy_wait_time[i].tolist()],
                 "mean_height_m": [
                     float(h / d) if d else None
                     for h, d in zip(heights[i].tolist(), duration[i].tolist(), strict=True)
@@ -135,6 +172,8 @@ def study(
     episodes: int,
     num_envs: int,
     seed: int,
+    *,
+    include_capacity: bool = False,
 ) -> list[dict]:
     if not fleets or min(fleets) < 2 or len(set(fleets)) != len(fleets):
         raise ValueError("use distinct fleet sizes >= 2")
@@ -150,10 +189,22 @@ def study(
         for offset in range(0, episodes, num_envs):
             first = seed + offset * 1009
             count = min(num_envs, episodes - offset)
-            template = build_curriculum_env(setup, count, first, device)
+            template = build_curriculum_env(
+                setup,
+                count,
+                first,
+                device,
+                local_obs_grid_size=model.config.local_obs_grid_size,
+                local_obs_radius_m=model.config.local_obs_radius_m,
+            )
             try:
                 cases = [variants(s, stage.deadline_per_leg) for s in template.scenarios]
-                for variant in VARIANTS:
+                variant_names: list[str] = list(VARIANTS)
+                if include_capacity:
+                    for case, scenario in zip(cases, template.scenarios, strict=True):
+                        case.update(capacity_variants(scenario, stage.deadline_per_leg))
+                    variant_names.extend(CAPACITY_VARIANTS)
+                for variant in variant_names:
                     env = TensorDroneEnv(
                         [c[variant] for c in cases], config=template.config, device=device
                     )
@@ -166,13 +217,38 @@ def study(
     return rows
 
 
+def _summarize_paired(
+    by_variant: dict[str, dict[int, dict]],
+    prefix: str,
+    control_name: str,
+) -> dict:
+    paired = {}
+    for field in ("deadline", "priority"):
+        effects = []
+        first_in_both = 0
+        for seed, first in by_variant[f"{prefix}{field}_0"].items():
+            a, b = first["launch_s"][:2], by_variant[f"{prefix}{field}_1"][seed]["launch_s"][:2]
+            if None not in a + b:
+                effects.append(((b[0] - a[0]) + (a[1] - b[1])) / 2)
+                first_in_both += int(a[0] < a[1] and b[1] < b[0])
+        paired[field] = {
+            "complete_pairs": len(effects),
+            "excluded_pairs": len(by_variant[control_name]) - len(effects),
+            "mean_advance_s": mean(effects) if effects else None,
+            "urgent_first_both_rate": first_in_both / len(effects) if effects else None,
+        }
+    return paired
+
+
 def summarize(rows: list[dict]) -> dict:
     """Pair within seed. Report censored launches separately from valid zero effects."""
     result = {}
+    present_variants = {r["variant"] for r in rows}
+    ordered = [v for v in (*VARIANTS, *CAPACITY_VARIANTS) if v in present_variants]
     for size in sorted({r["drones"] for r in rows}):
         by_variant = {
             v: {r["seed"]: r for r in rows if r["drones"] == size and r["variant"] == v}
-            for v in VARIANTS
+            for v in ordered
         }
         groups = {}
         for variant, group in by_variant.items():
@@ -186,20 +262,11 @@ def summarize(rows: list[dict]) -> dict:
                 "collision_rate": mean(r["collision"] for r in group.values()),
                 "separation_rate": mean(r["separation_s"] > 0 for r in group.values()),
             }
-        paired = {}
-        for field in ("deadline", "priority"):
-            effects = []
-            first_in_both = 0
-            for seed, first in by_variant[field + "_0"].items():
-                a, b = first["launch_s"][:2], by_variant[field + "_1"][seed]["launch_s"][:2]
-                if None not in a + b:
-                    effects.append(((b[0] - a[0]) + (a[1] - b[1])) / 2)
-                    first_in_both += int(a[0] < a[1] and b[1] < b[0])
-            paired[field] = {
-                "complete_pairs": len(effects),
-                "excluded_pairs": len(by_variant["control"]) - len(effects),
-                "mean_advance_s": mean(effects) if effects else None,
-                "urgent_first_both_rate": first_in_both / len(effects) if effects else None,
-            }
-        result[str(size)] = {"groups": groups, "paired": paired}
+        entry: dict = {
+            "groups": groups,
+            "paired": _summarize_paired(by_variant, "", "control"),
+        }
+        if all(v in by_variant for v in CAPACITY_VARIANTS):
+            entry["paired_capacity"] = _summarize_paired(by_variant, "cap_", "cap_control")
+        result[str(size)] = entry
     return result

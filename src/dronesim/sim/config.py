@@ -85,6 +85,13 @@ class RewardConfig:
     movement_epsilon: float = 0.02
     exploration_grid_size: int = 16
     priority_weight: float = 0.25
+    separation_risk_enabled: bool = False
+    separation_risk_weight: float = 1.0
+    separation_risk_margin_m: float = 5.0
+    no_fly_risk_enabled: bool = False
+    no_fly_risk_weight: float = 2.0
+    no_fly_risk_margin_m: float = 15.0
+    unfinished_task_on_truncation: bool = True
 
     def __post_init__(self) -> None:
         if (
@@ -106,6 +113,10 @@ class RewardConfig:
                 self.unfinished_task,
                 self.movement_epsilon,
                 self.priority_weight,
+                self.separation_risk_weight,
+                self.separation_risk_margin_m,
+                self.no_fly_risk_weight,
+                self.no_fly_risk_margin_m,
             )
             < 0
         ):
@@ -115,16 +126,43 @@ class RewardConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class PerturbationConfig:
+    """Optional seeded wind, dynamics scale, and observation-only localization noise."""
+
+    enabled: bool = False
+    seed: int = 0
+    wind_mean_xy: tuple[float, float] = (0.0, 0.0)
+    wind_gust_std: float = 0.0
+    dynamics_scale_range: tuple[float, float] = (1.0, 1.0)
+    position_noise_std_m: float = 0.0
+    velocity_noise_std_mps: float = 0.0
+
+    def __post_init__(self) -> None:
+        if (
+            self.wind_gust_std < 0.0
+            or self.position_noise_std_m < 0.0
+            or self.velocity_noise_std_mps < 0.0
+        ):
+            raise ValueError("noise and gust standard deviations cannot be negative")
+        lo, hi = self.dynamics_scale_range
+        if lo <= 0.0 or lo > hi:
+            raise ValueError("dynamics_scale_range must satisfy 0 < lo <= hi")
+
+
+@dataclass(frozen=True, slots=True)
 class SimulatorConfig:
     dynamics: DynamicsConfig = field(default_factory=DynamicsConfig)
     safety: SafetyConfig = field(default_factory=SafetyConfig)
     energy: EnergyConfig = field(default_factory=EnergyConfig)
     reward: RewardConfig = field(default_factory=RewardConfig)
+    perturbation: PerturbationConfig = field(default_factory=PerturbationConfig)
     max_episode_steps: int = 12_000
     validate_actions: bool = False
     map_grid_size: int = 64
     raster_chunk_size: int = 32
     priority_normalization: float = 9.0
+    local_obs_grid_size: int = 0
+    local_obs_radius_m: float = 50.0
 
     def __post_init__(self) -> None:
         if (
@@ -133,3 +171,5 @@ class SimulatorConfig:
             or self.priority_normalization <= 0
         ):
             raise ValueError("episode and grid sizes must be positive")
+        if self.local_obs_grid_size < 0 or self.local_obs_radius_m <= 0:
+            raise ValueError("invalid local observation settings")

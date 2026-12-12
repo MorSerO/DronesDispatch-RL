@@ -76,6 +76,27 @@ class FleetAttention(nn.Module):
         return tokens + self.out(message.transpose(1, 2).reshape(batch, count, width))
 
 
+class LocalMapEncoder(nn.Module):
+    """Per-drone CNN encoding high-resolution egocentric geometry patches `[B, N, 4, G, G]`."""
+
+    def __init__(self, channels: int, d_model: int) -> None:
+        super().__init__()
+        self.network = nn.Sequential(
+            nn.Conv2d(channels, 32, kernel_size=3, stride=2, padding=1),
+            nn.GELU(),
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
+            nn.GELU(),
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(1),
+            nn.Linear(64, d_model),
+        )
+
+    def forward(self, local_maps: Tensor) -> Tensor:
+        batch, count, channels, height, width = local_maps.shape
+        encoded = self.network(local_maps.reshape(batch * count, channels, height, width))
+        return encoded.reshape(batch, count, -1)
+
+
 class CloudBrainActorCritic(nn.Module):
     """One centralized policy producing one continuous action per active drone."""
 
@@ -88,6 +109,8 @@ class CloudBrainActorCritic(nn.Module):
         )
         model = self.config
         self.map_encoder = MapEncoder(model.map_channels, model.d_model, model.map_token_grid)
+        if model.local_obs_grid_size > 0:
+            self.local_map_encoder = LocalMapEncoder(model.map_channels, model.d_model)
         if model.map_token_grid > 1:
             self.cross_attention = nn.MultiheadAttention(
                 model.d_model, model.num_heads, batch_first=True
@@ -125,8 +148,69 @@ class CloudBrainActorCritic(nn.Module):
             nn.GELU(),
             nn.Linear(model.head_hidden_size, 2 if model.auxiliary_horizon else 1),
         )
+        if model.per_agent_critic:
+            self.agent_value_head = nn.Sequential(
+                nn.Linear(model.d_model, model.head_hidden_size),
+                nn.GELU(),
+                nn.Linear(model.head_hidden_size, 1),
+            )
+        if model.cost_critic:
+            self.cost_value_head = nn.Sequential(
+                nn.Linear(model.d_model, model.head_hidden_size),
+                nn.GELU(),
+                nn.Linear(model.head_hidden_size, 1),
+            )
         self.log_std = nn.Parameter(torch.tensor(model.initial_action_std).log())
+        self._map_cache_enabled = bool(model.cache_map_features)
+        self._cached_map_ref: Tensor | None = None
+        self._cached_map_version: int = -1
+        self._cached_param_versions: tuple[int, ...] = ()
+        self._cached_autocast_key: tuple[bool, torch.dtype | None] | None = None
+        self._cached_map_tokens: Tensor | None = None
+        self.map_cache_hits: int = 0
+        self.map_cache_misses: int = 0
         self._initialize()
+
+    def set_map_cache(self, enabled: bool) -> None:
+        self._map_cache_enabled = bool(enabled)
+        if not self._map_cache_enabled:
+            self.invalidate_map_cache()
+
+    def invalidate_map_cache(self) -> None:
+        self._cached_map_ref = None
+        self._cached_map_version = -1
+        self._cached_param_versions = ()
+        self._cached_autocast_key = None
+        self._cached_map_tokens = None
+
+    def _encode_map(self, map_feat: Tensor) -> Tensor:
+        if not self._map_cache_enabled or torch.is_grad_enabled():
+            return self.map_encoder(map_feat)
+        device_type = map_feat.device.type
+        autocast_on = torch.is_autocast_enabled(device_type)
+        autocast_key = (
+            autocast_on,
+            torch.get_autocast_dtype(device_type) if autocast_on else None,
+        )
+        param_versions = tuple(param._version for param in self.map_encoder.parameters())
+        if (
+            self._cached_map_tokens is not None
+            and self._cached_map_ref is map_feat
+            and map_feat._version == self._cached_map_version
+            and param_versions == self._cached_param_versions
+            and autocast_key == self._cached_autocast_key
+            and self._cached_map_tokens.device == map_feat.device
+        ):
+            self.map_cache_hits += 1
+            return self._cached_map_tokens
+        self.map_cache_misses += 1
+        cells = self.map_encoder(map_feat)
+        self._cached_map_ref = map_feat
+        self._cached_map_version = map_feat._version
+        self._cached_param_versions = param_versions
+        self._cached_autocast_key = autocast_key
+        self._cached_map_tokens = cells
+        return cells
 
     def forward(
         self, observation: Mapping[str, Tensor] | BatchedObservation,
@@ -139,12 +223,44 @@ class CloudBrainActorCritic(nn.Module):
         self, observation: Mapping[str, Tensor] | BatchedObservation,
         *, detach_value_features: bool = False,
     ) -> tuple[Tensor, Tensor]:
-        """Return all critic predictions for training, primary value first."""
-        cells = self.map_encoder(observation["map_feat"])
+        """Return all team critic predictions for training, primary value first."""
+        mean, values, _ = self.forward_all(observation, detach_value_features=detach_value_features)
+        return mean, values
+
+    def forward_all(
+        self,
+        observation: Mapping[str, Tensor] | BatchedObservation,
+        *,
+        detach_value_features: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
+        """Return `(action_mean, team_values [B, 1|2], agent_values [B, N] | None)`."""
+        mean, values, agent_values, _ = self.forward_extended(
+            observation, detach_value_features=detach_value_features
+        )
+        return mean, values, agent_values
+
+    def forward_extended(
+        self,
+        observation: Mapping[str, Tensor] | BatchedObservation,
+        *,
+        detach_value_features: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+        """Return `(action_mean, team_values, agent_values | None, cost_value | None)`."""
+        cells = self._encode_map(observation["map_feat"])
         map_token = cells.mean(dim=1, keepdim=True) + self.map_type_embedding
         mask = observation["drone_mask"]
         states = observation["drones"].masked_fill(~mask.unsqueeze(-1), 0.0)
         drone_tokens = self.drone_encoder(states) + self.drone_type_embedding
+        if self.config.local_obs_grid_size > 0:
+            local_map = observation.get("local_map")
+            if local_map is None:
+                raise ValueError(
+                    "model configured with local_obs_grid_size > 0 requires 'local_map' observation"
+                )
+            local_tokens = self.local_map_encoder(local_map)
+            drone_tokens = drone_tokens + torch.where(
+                mask.unsqueeze(-1), local_tokens, torch.zeros_like(local_tokens)
+            )
         if self.config.map_token_grid > 1:
             context, _ = self.cross_attention(
                 self.query_norm(drone_tokens), cells, cells, need_weights=False
@@ -154,17 +270,44 @@ class CloudBrainActorCritic(nn.Module):
             drone_tokens = self.fleet_attention(drone_tokens, states, mask)
         tokens = torch.cat((map_token, drone_tokens), dim=1)
         map_mask = torch.zeros((tokens.shape[0], 1), dtype=torch.bool, device=tokens.device)
-        padding_mask = torch.cat((map_mask, ~observation["drone_mask"]), dim=1)
-        encoded = self.output_norm(self.transformer(tokens, src_key_padding_mask=padding_mask))
-        action_mean = self.policy_head(encoded[:, 1:])
+        padding_mask = torch.cat((map_mask, ~mask), dim=1)
+        attn_mask: Tensor | None = None
+        if self.config.independent_agents:
+            seq_len = tokens.shape[1]
+            # Strict multi-layer peer isolation (IPPO): map token attends only to itself,
+            # and drone i attends only to map token (0) and itself (i+1).
+            attn_mask = torch.ones((seq_len, seq_len), dtype=torch.bool, device=tokens.device)
+            attn_mask[:, 0] = False
+            attn_mask.fill_diagonal_(False)
+        encoded = self.output_norm(
+            self.transformer(tokens, mask=attn_mask, src_key_padding_mask=padding_mask)
+        )
+        drone_encoded = encoded[:, 1:]
+        action_mean = self.policy_head(drone_encoded)
         value_features = encoded[:, 0].detach() if detach_value_features else encoded[:, 0]
         value = self.value_head(value_features)
         action_mean = torch.where(
-            observation["drone_mask"].unsqueeze(-1),
+            mask.unsqueeze(-1),
             action_mean,
             torch.zeros_like(action_mean),
         )
-        return action_mean, value
+        agent_values: Tensor | None = None
+        if self.config.per_agent_critic:
+            agent_features = drone_encoded.detach() if detach_value_features else drone_encoded
+            agent_values = self.agent_value_head(agent_features).squeeze(-1)
+            agent_values = torch.where(mask, agent_values, torch.zeros_like(agent_values))
+        cost_value: Tensor | None = None
+        if self.config.cost_critic:
+            cost_value = self.cost_value_head(value_features).squeeze(-1)
+        return action_mean, value, agent_values, cost_value
+
+    def critic_parameters(self) -> list[nn.Parameter]:
+        params = list(self.value_head.parameters())
+        if self.config.per_agent_critic:
+            params.extend(self.agent_value_head.parameters())
+        if self.config.cost_critic:
+            params.extend(self.cost_value_head.parameters())
+        return params
 
     def load_policy_weights(
         self, weights: Mapping[str, Tensor], *, warm_start: bool = False
@@ -172,16 +315,20 @@ class CloudBrainActorCritic(nn.Module):
         """Reject incompatible sizes before modifying parameters, even on warm starts."""
         target = self.state_dict()
         if warm_start:
-            # Only the old actor and shared backbone transfer. Spatial attention
-            # and fleet attention keep their initialization on legacy imports.
+            # Only the old actor and shared backbone transfer. Spatial attention,
+            # fleet attention, local encoder, and critics keep initialization on warm imports.
             weights = {
                 key: value for key, value in weights.items()
-                if key != "log_std" and not key.startswith("value_head.")
+                if key != "log_std"
+                and not key.startswith("value_head.")
+                and not key.startswith("agent_value_head.")
+                and not key.startswith("cost_value_head.")
             }
         missing = target.keys() - weights.keys()
         if warm_start:
             optional = (
-                "value_head.", "map_encoder.position.", "cross_attention.",
+                "value_head.", "agent_value_head.", "cost_value_head.",
+                "local_map_encoder.", "map_encoder.position.", "cross_attention.",
                 "query_norm.", "fleet_attention.",
             )
             missing = {
@@ -200,6 +347,7 @@ class CloudBrainActorCritic(nn.Module):
                 f"First differing keys: {sorted(missing.union(incompatible))[:3]}"
             )
         self.load_state_dict(weights, strict=not warm_start)
+        self.invalidate_map_cache()
 
     def distribution(self, action_mean: Tensor) -> Normal:
         maximum = self.log_std.new_tensor(self.config.maximum_action_std).log()
@@ -228,6 +376,38 @@ class CloudBrainActorCritic(nn.Module):
         )
         action = self.decode_actions(raw_action, observation["drone_mask"])
         return action, raw_action, log_probability, value
+
+    @torch.no_grad()
+    def act_with_agent_values(
+        self,
+        observation: Mapping[str, Tensor] | BatchedObservation,
+        deterministic: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor | None]:
+        mean, team_values, agent_values = self.forward_all(observation)
+        distribution = self.distribution(mean)
+        raw_action = mean if deterministic else distribution.sample()
+        log_probability = distribution.log_prob(raw_action).sum(dim=-1)
+        log_probability = torch.where(
+            observation["drone_mask"], log_probability, torch.zeros_like(log_probability)
+        )
+        action = self.decode_actions(raw_action, observation["drone_mask"])
+        return action, raw_action, log_probability, team_values[:, 0], agent_values
+
+    @torch.no_grad()
+    def act_extended(
+        self,
+        observation: Mapping[str, Tensor] | BatchedObservation,
+        deterministic: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor | None, Tensor | None]:
+        mean, team_values, agent_values, cost_value = self.forward_extended(observation)
+        distribution = self.distribution(mean)
+        raw_action = mean if deterministic else distribution.sample()
+        log_probability = distribution.log_prob(raw_action).sum(dim=-1)
+        log_probability = torch.where(
+            observation["drone_mask"], log_probability, torch.zeros_like(log_probability)
+        )
+        action = self.decode_actions(raw_action, observation["drone_mask"])
+        return action, raw_action, log_probability, team_values[:, 0], agent_values, cost_value
 
     def evaluate_actions(
         self,
@@ -268,3 +448,7 @@ class CloudBrainActorCritic(nn.Module):
                 nn.init.zeros_(module.bias)
         nn.init.orthogonal_(self.policy_head[-1].weight, gain=0.01)
         nn.init.orthogonal_(self.value_head[-1].weight, gain=1.0)
+        if self.config.per_agent_critic:
+            nn.init.orthogonal_(self.agent_value_head[-1].weight, gain=1.0)
+        if self.config.cost_critic:
+            nn.init.orthogonal_(self.cost_value_head[-1].weight, gain=1.0)

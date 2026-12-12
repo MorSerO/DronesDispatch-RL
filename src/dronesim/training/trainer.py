@@ -61,7 +61,8 @@ class PPOTrainer:
         self.recent_lateness: deque[float] = deque(maxlen=200)
         self.recent_diagnostics = {
             key: deque(maxlen=200) for key in (
-                "return", "discounted_return", "timeout", "boundary", "altitude",
+                "return", "discounted_return", "timeout", "terminated", "truncated",
+                "boundary", "altitude", "safety_cost",
                 "deadline_miss_rate", "accumulated_overdue", "never_airborne",
                 "episode_seconds", "horizontal_speed", "height",
             )
@@ -115,9 +116,16 @@ class PPOTrainer:
                     update_metrics = self.ppo.pretrain_value(self.buffer, self.minibatch_size)
                     self.critic_warmup_remaining -= 1
                 else:
+                    observed_cost = (
+                        _mean(self.recent_diagnostics["safety_cost"])
+                        if self.recent_diagnostics["safety_cost"]
+                        else None
+                    )
                     update_metrics = self.ppo.update(
-                        self.buffer, self.minibatch_size,
+                        self.buffer,
+                        self.minibatch_size,
                         imitation_coefficient=self._imitation_coefficient(),
+                        observed_episode_cost=observed_cost,
                     )
                 teacher_loss = None
             update_seconds = time.perf_counter() - update_started
@@ -226,7 +234,14 @@ class PPOTrainer:
                     "heldout": self.config.seed + self.stage_index * 100_000 + 1_000_000,
                 }
                 for split, seed in seeds.items():
-                    env = build_curriculum_env(stage, count, seed, self.device)
+                    env = build_curriculum_env(
+                        stage,
+                        count,
+                        seed,
+                        self.device,
+                        local_obs_grid_size=self.config.model.local_obs_grid_size,
+                        local_obs_radius_m=self.config.model.local_obs_radius_m,
+                    )
                     try:
                         for mode in ("deterministic", "sampled"):
                             observation, _ = env.reset(seed)
@@ -260,25 +275,64 @@ class PPOTrainer:
             1 - stage.teacher_min_control_probability
         )
         self.model.eval()
+        per_agent = self.config.model.per_agent_critic
+        cost_critic = self.config.model.cost_critic
+        track_cost = self.config.ppo.cost_constraint_enabled
         for _step in range(self.config.ppo.rollout_steps):
             teacher_action = self.teacher.act(self.env)
             # Query the teacher on visited student states as well as expert states.
             with torch.no_grad(), torch.autocast(
                 self.device.type, dtype=self.ppo.amp_dtype, enabled=self.ppo.amp_enabled
             ):
-                student_action, raw, log_probability, value = self.model.act(self.observation)
+                if per_agent or cost_critic:
+                    (
+                        student_action,
+                        raw,
+                        log_probability,
+                        value,
+                        agent_value,
+                        cost_value,
+                    ) = self.model.act_extended(self.observation)
+                else:
+                    student_action, raw, log_probability, value = self.model.act(self.observation)
+                    agent_value = None
+                    cost_value = None
             use_teacher = torch.rand(
                 (self.config.num_envs, 1, 1), device=self.device
             ) < self.teacher_control_probability
             action = torch.where(use_teacher, teacher_action, student_action.float())
-            self.teacher_buffer.add(self.observation["drones"], teacher_action)
+            local_map = self.observation.get("local_map")
+            self.teacher_buffer.add(
+                self.observation["drones"], teacher_action, local_maps=local_map
+            )
             next_observation, reward, done, info = self.env.step(action)
-            # These targets train only the value head, never PPO importance ratios.
+            terminated = info.get("terminated", done)
+            truncated = info.get("truncated", torch.zeros_like(done))
+            trunc_boot, agent_trunc_boot, cost_trunc_boot = self._truncated_bootstrap(
+                next_observation, truncated
+            )
+            agent_rewards = info.get("agent_rewards")
+            step_cost = self._step_safety_cost(info["events"]) if track_cost else None
+            # These targets train only the critic head(s), never PPO importance ratios.
             self.buffer.add(
                 self.observation["drones"], raw, log_probability,
                 reward * self.config.ppo.reward_scale, done, value,
+                terminated=terminated,
+                truncated=truncated,
+                truncated_bootstrap_values=trunc_boot,
+                agent_rewards=(
+                    agent_rewards * self.config.ppo.reward_scale
+                    if per_agent and agent_rewards is not None
+                    else None
+                ),
+                agent_values=agent_value,
+                agent_truncated_bootstrap_values=agent_trunc_boot,
+                local_maps=local_map,
+                costs=step_cost,
+                cost_values=cost_value,
+                cost_truncated_bootstrap_values=cost_trunc_boot,
             )
-            self._track_episode_step(reward)
+            self._track_episode_step(reward, step_cost)
             if done.any().item():
                 self._record_completed_episodes(done, info["metrics"], info["events"])
                 next_observation, _ = self.env.reset_done(done)
@@ -311,6 +365,9 @@ class PPOTrainer:
         self.model.eval()
         amp_enabled = self.config.ppo.mixed_precision and self.device.type == "cuda"
         amp_dtype = torch.bfloat16 if self.config.ppo.amp_dtype == "bfloat16" else torch.float16
+        per_agent = self.config.model.per_agent_critic
+        cost_critic = self.config.model.cost_critic
+        track_cost = self.config.ppo.cost_constraint_enabled
         for _step in range(self.config.ppo.rollout_steps):
             teacher_action = (
                 self.teacher.act(self.env) if self._imitation_coefficient() > 0 else None
@@ -323,8 +380,28 @@ class PPOTrainer:
                     enabled=amp_enabled,
                 ),
             ):
-                action, raw_action, log_probability, value = self.model.act(self.observation)
+                if per_agent or cost_critic:
+                    (
+                        action,
+                        raw_action,
+                        log_probability,
+                        value,
+                        agent_value,
+                        cost_value,
+                    ) = self.model.act_extended(self.observation)
+                else:
+                    action, raw_action, log_probability, value = self.model.act(self.observation)
+                    agent_value = None
+                    cost_value = None
+            local_map = self.observation.get("local_map")
             next_observation, reward, done, info = self.env.step(action.float())
+            terminated = info.get("terminated", done)
+            truncated = info.get("truncated", torch.zeros_like(done))
+            trunc_boot, agent_trunc_boot, cost_trunc_boot = self._truncated_bootstrap(
+                next_observation, truncated
+            )
+            agent_rewards = info.get("agent_rewards")
+            step_cost = self._step_safety_cost(info["events"]) if track_cost else None
             self.buffer.add(
                 self.observation["drones"],
                 raw_action,
@@ -333,14 +410,70 @@ class PPOTrainer:
                 done,
                 value,
                 teacher_actions=teacher_action,
+                terminated=terminated,
+                truncated=truncated,
+                truncated_bootstrap_values=trunc_boot,
+                agent_rewards=(
+                    agent_rewards * self.config.ppo.reward_scale
+                    if per_agent and agent_rewards is not None
+                    else None
+                ),
+                agent_values=agent_value,
+                agent_truncated_bootstrap_values=agent_trunc_boot,
+                local_maps=local_map,
+                costs=step_cost,
+                cost_values=cost_value,
+                cost_truncated_bootstrap_values=cost_trunc_boot,
             )
-            self._track_episode_step(reward)
+            self._track_episode_step(reward, step_cost)
             if done.any().item():
                 self._record_completed_episodes(done, info["metrics"], info["events"])
                 next_observation, _ = self.env.reset_done(done)
             self.observation = next_observation
         self._bootstrap_buffer()
         self.model.train()
+
+    def _step_safety_cost(self, events: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Non-negative per-env safety cost for constrained PPO (events + risk)."""
+        cost = (
+            events["collision"].any(dim=1).float()
+            + events["no_fly_violation"].any(dim=1).float()
+            + events["altitude_violation"].any(dim=1).float()
+            + events["boundary_violation"].any(dim=1).float()
+            + events["separation_risk_cost"].sum(dim=1).float()
+            + events["no_fly_risk_cost"].sum(dim=1).float()
+        )
+        if not self.env.config.reward.separation_risk_enabled:
+            cost = cost + events["separation_violation"].any(dim=1).float() * self.env.dt
+        return cost
+
+    def _truncated_bootstrap(
+        self, pre_reset_observation: dict[str, torch.Tensor], truncated: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if not truncated.any().item():
+            return None, None, None
+        with (
+            torch.no_grad(),
+            torch.autocast(
+                device_type=self.device.type,
+                dtype=self.ppo.amp_dtype,
+                enabled=self.ppo.amp_enabled,
+            ),
+        ):
+            _, team_values, agent_values, cost_values = self.model.forward_extended(
+                pre_reset_observation
+            )
+        final_value = team_values[:, 0].float()
+        team_boot = torch.where(truncated, final_value, torch.zeros_like(final_value))
+        agent_boot = None
+        if agent_values is not None:
+            av = agent_values.float()
+            agent_boot = torch.where(truncated[:, None], av, torch.zeros_like(av))
+        cost_boot = None
+        if cost_values is not None:
+            cv = cost_values.float()
+            cost_boot = torch.where(truncated, cv, torch.zeros_like(cv))
+        return team_boot, agent_boot, cost_boot
 
     def _bootstrap_buffer(self) -> None:
         with (
@@ -351,10 +484,16 @@ class PPOTrainer:
                 enabled=self.ppo.amp_enabled,
             ),
         ):
-            _, last_value = self.model(self.observation)
+            _, team_values, agent_values, cost_values = self.model.forward_extended(
+                self.observation
+            )
         self.buffer.compute_gae(
-            last_value.float(), self.config.ppo.gamma, self.config.ppo.gae_lambda,
+            team_values[:, 0].float(),
+            self.config.ppo.gamma,
+            self.config.ppo.gae_lambda,
             self.config.model.auxiliary_horizon,
+            last_agent_values=agent_values.float() if agent_values is not None else None,
+            last_cost_value=cost_values.float() if cost_values is not None else None,
         )
 
     def _reset_episode_tracking(self) -> None:
@@ -363,11 +502,16 @@ class PPOTrainer:
         self.running_discount = torch.ones_like(self.running_return)
         self.running_speed = torch.zeros_like(self.running_return)
         self.running_height = torch.zeros_like(self.running_return)
+        self.running_safety_cost = torch.zeros_like(self.running_return)
 
-    def _track_episode_step(self, reward: torch.Tensor) -> None:
+    def _track_episode_step(
+        self, reward: torch.Tensor, safety_cost: torch.Tensor | None = None
+    ) -> None:
         self.running_return += reward
         self.running_discounted_return += self.running_discount * reward
         self.running_discount *= self.config.ppo.gamma
+        if safety_cost is not None:
+            self.running_safety_cost += safety_cost
         mask = self.env.scenario_batch.drone_mask
         count = mask.sum(1).clamp_min(1)
         speed = torch.linalg.vector_norm(self.env.velocities[..., :2], dim=-1)
@@ -396,8 +540,11 @@ class PPOTrainer:
             "return": self.running_return,
             "discounted_return": self.running_discounted_return,
             "timeout": events["timeout"].float(),
+            "terminated": events.get("terminated", done).float(),
+            "truncated": events.get("truncated", torch.zeros_like(done)).float(),
             "boundary": (metrics["boundary_violation_count"] > 0).float(),
             "altitude": (metrics["altitude_violation_count"] > 0).float(),
+            "safety_cost": self.running_safety_cost,
             "deadline_miss_rate": (
                 metrics["deadline_miss_count"] / metrics["total_tasks"].clamp_min(1)
             ),
@@ -411,7 +558,7 @@ class PPOTrainer:
             self.recent_diagnostics[key].extend(value[indices].detach().cpu().tolist())
         for value in (
             self.running_return, self.running_discounted_return,
-            self.running_speed, self.running_height,
+            self.running_speed, self.running_height, self.running_safety_cost,
         ):
             value[done] = 0
         self.running_discount[done] = 1
@@ -446,6 +593,10 @@ class PPOTrainer:
             "policy_loss": metrics.policy_loss if metrics else None,
             "value_loss": metrics.value_loss if metrics else None,
             "short_value_loss": metrics.short_value_loss if metrics else None,
+            "agent_value_loss": metrics.agent_value_loss if metrics else None,
+            "cost_value_loss": metrics.cost_value_loss if metrics else None,
+            "mean_safety_cost": metrics.mean_safety_cost if metrics else None,
+            "lagrange_multiplier": metrics.lagrange_multiplier if metrics else None,
             "entropy": metrics.entropy if metrics else None,
             "approximate_kl": metrics.approximate_kl if metrics else None,
             "clip_fraction": metrics.clip_fraction if metrics else None,
@@ -541,6 +692,7 @@ class PPOTrainer:
         qualified_steps = self.promotion_qualification_steps
         self.save_checkpoint()
         self.env.close()
+        self.model.invalidate_map_cache()
         self.stage_index += 1
         self.stage_steps = 0
         self.promotion_qualification_steps = 0
@@ -576,6 +728,7 @@ class PPOTrainer:
 
     def _refresh_stage_maps(self) -> None:
         self.env.close()
+        self.model.invalidate_map_cache()
         self.map_refresh_index += 1
         self.last_map_refresh_steps = self.stage_steps
         self.env = self._build_stage_env()
@@ -596,6 +749,8 @@ class PPOTrainer:
             self.config.num_envs,
             self._stage_seed(),
             self.device,
+            local_obs_grid_size=self.config.model.local_obs_grid_size,
+            local_obs_radius_m=self.config.model.local_obs_radius_m,
         )
 
     def _stage_seed(self) -> int:
@@ -609,6 +764,9 @@ class PPOTrainer:
             self.config.model.drone_state_size,
             self.observation["map_feat"],
             self.observation["drone_mask"],
+            per_agent=self.config.model.per_agent_critic,
+            local_obs_grid_size=self.config.model.local_obs_grid_size,
+            track_cost=self.config.ppo.cost_constraint_enabled,
         )
 
     def _new_teacher_buffer(self) -> TeacherBuffer:
@@ -619,6 +777,7 @@ class PPOTrainer:
             self.config.model.drone_state_size,
             self.observation["map_feat"],
             self.observation["drone_mask"],
+            local_obs_grid_size=self.config.model.local_obs_grid_size,
         )
 
     def _resolve_minibatch_size(self) -> int:
@@ -634,6 +793,18 @@ class PPOTrainer:
         destination = Path(path) if path else self.checkpoint_dir / f"step-{self.global_steps}.pt"
         state = {
             "version": 2,
+            "model_features": {
+                "map_token_grid": self.config.model.map_token_grid,
+                "relation_attention": self.config.model.relation_attention,
+                "auxiliary_horizon": self.config.model.auxiliary_horizon,
+                "per_agent_critic": self.config.model.per_agent_critic,
+                "local_obs_grid_size": self.config.model.local_obs_grid_size,
+                "local_obs_radius_m": self.config.model.local_obs_radius_m,
+                "cache_map_features": self.config.model.cache_map_features,
+                "cost_critic": self.config.model.cost_critic,
+                "credit_assignment_mode": self.config.ppo.credit_assignment_mode,
+                "cost_constraint_enabled": self.config.ppo.cost_constraint_enabled,
+            },
             "config": self.config.to_dict(),
             "model": self.model.state_dict(),
             "ppo": self.ppo.state_dict(),

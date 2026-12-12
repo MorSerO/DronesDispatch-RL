@@ -30,6 +30,7 @@ dronesim-benchmark-training = "dronesim.cli:benchmark_training_main"
 dronesim-evaluate = "dronesim.cli:evaluate_main"
 dronesim-behavior = "dronesim.cli:behavior_main"
 dronesim-policy-view = "dronesim.cli:policy_view_main"
+dronesim-compare-replay = "dronesim.cli:compare_replay_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
