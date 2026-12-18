@@ -28,7 +28,7 @@ model:
 ppo:
   credit_assignment_mode: team
   auxiliary_coefficient: 0.1
-  total_env_steps: 20000000
+  total_env_steps: 40000000
   rollout_steps: 512
   learning_rate: 0.00012
   final_learning_rate: 0.000012
@@ -49,9 +49,19 @@ ppo:
   transition_imitation_coefficient: 0.5
   max_grad_norm: 0.5
   target_kl: 0.025
+  # 单步 AdamW 更新在 std=0.06 时就会让整批 KL 远超目标，并且价值损失经共享骨干拖动策略。
+  # 因此按整批更新后 KL 自适应调学习率，并把价值梯度传入共享骨干的比例降到 0.1。
+  adaptive_kl_learning_rate: true
+  adaptive_lr_factor: 1.5
+  adaptive_lr_initial_scale: 0.1
+  adaptive_lr_min_scale: 0.00001
+  adaptive_lr_max_scale: 1.0
+  critic_backbone_gradient_scale: 0.1
+  # 单个 256 样本小批的 KL 估计噪声大；提前停止放宽到 3 倍目标，由整批 KL 调节学习率。
+  kl_early_stop_multiplier: 3.0
   normalize_advantages: true
   anneal_learning_rate: true
-  mixed_precision: true
+  mixed_precision: false  # bf16 舍入误差在 std=0.06 时产生的 KL 噪声与目标 KL 同量级
   amp_dtype: bfloat16
   checkpoint_interval_steps: 5000000
   log_interval_updates: 1
@@ -88,7 +98,7 @@ curriculum:
     success_threshold: 0.96
     min_env_steps: 2000000
     promotion_hold_steps: 500000
-    max_env_steps: 0
+    max_env_steps: 6000000
 
   - name: C2_pair_sparse
     map_size: 250
@@ -100,10 +110,10 @@ curriculum:
     deadline_per_leg: 220
     min_deadline_fraction: 0.5
     episode_seconds: 420
-    success_threshold: 0.94
+    success_threshold: 0.90
     min_env_steps: 3000000
     promotion_hold_steps: 500000
-    max_env_steps: 0
+    max_env_steps: 10000000
 
   - name: C3_four_drones
     map_size: 350

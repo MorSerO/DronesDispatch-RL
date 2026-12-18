@@ -244,8 +244,14 @@ class CloudBrainActorCritic(nn.Module):
         observation: Mapping[str, Tensor] | BatchedObservation,
         *,
         detach_value_features: bool = False,
+        value_gradient_scale: float = 1.0,
     ) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
-        """Return `(action_mean, team_values, agent_values | None, cost_value | None)`."""
+        """Return `(action_mean, team_values, agent_values | None, cost_value | None)`.
+
+        `value_gradient_scale` scales the critic gradient that reaches the shared backbone
+        (1 = joint training, 0 = detached); `detach_value_features=True` forces 0.
+        """
+        critic_scale = 0.0 if detach_value_features else float(value_gradient_scale)
         cells = self._encode_map(observation["map_feat"])
         map_token = cells.mean(dim=1, keepdim=True) + self.map_type_embedding
         mask = observation["drone_mask"]
@@ -284,7 +290,7 @@ class CloudBrainActorCritic(nn.Module):
         )
         drone_encoded = encoded[:, 1:]
         action_mean = self.policy_head(drone_encoded)
-        value_features = encoded[:, 0].detach() if detach_value_features else encoded[:, 0]
+        value_features = _scale_gradient(encoded[:, 0], critic_scale)
         value = self.value_head(value_features)
         action_mean = torch.where(
             mask.unsqueeze(-1),
@@ -293,7 +299,7 @@ class CloudBrainActorCritic(nn.Module):
         )
         agent_values: Tensor | None = None
         if self.config.per_agent_critic:
-            agent_features = drone_encoded.detach() if detach_value_features else drone_encoded
+            agent_features = _scale_gradient(drone_encoded, critic_scale)
             agent_values = self.agent_value_head(agent_features).squeeze(-1)
             agent_values = torch.where(mask, agent_values, torch.zeros_like(agent_values))
         cost_value: Tensor | None = None
@@ -452,3 +458,12 @@ class CloudBrainActorCritic(nn.Module):
             nn.init.orthogonal_(self.agent_value_head[-1].weight, gain=1.0)
         if self.config.cost_critic:
             nn.init.orthogonal_(self.cost_value_head[-1].weight, gain=1.0)
+
+
+def _scale_gradient(features: Tensor, scale: float) -> Tensor:
+    """Identity in the forward pass; multiplies the backward gradient by `scale`."""
+    if scale >= 1.0:
+        return features
+    if scale <= 0.0:
+        return features.detach()
+    return features * scale + features.detach() * (1.0 - scale)

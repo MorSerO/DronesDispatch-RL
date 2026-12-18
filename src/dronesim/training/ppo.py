@@ -49,8 +49,21 @@ class PPOOptimizer:
         self.model = model
         self.config = config
         self.device = device
+        if config.adaptive_kl_learning_rate:
+            # Critic heads keep the scheduled rate; only the actor and shared backbone use
+            # the KL-adaptive scale, so value fitting does not stall when the policy rate
+            # must be tiny to respect the trust region.
+            critic_ids = {id(parameter) for parameter in model.critic_parameters()}
+            actor = [p for p in model.parameters() if id(p) not in critic_ids]
+            critic = [p for p in model.parameters() if id(p) in critic_ids]
+            parameter_groups: list[dict[str, object]] = [
+                {"params": actor, "role": "actor"},
+                {"params": critic, "role": "critic"},
+            ]
+        else:
+            parameter_groups = [{"params": list(model.parameters()), "role": "all"}]
         self.optimizer = torch.optim.AdamW(
-            model.parameters(), lr=config.learning_rate, eps=1e-5, weight_decay=0.0
+            parameter_groups, lr=config.learning_rate, eps=1e-5, weight_decay=0.0
         )
         self.amp_enabled = config.mixed_precision and device.type == "cuda"
         self.amp_dtype = torch.bfloat16 if config.amp_dtype == "bfloat16" else torch.float16
@@ -58,6 +71,9 @@ class PPOOptimizer:
         self.scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
         self.lagrange_multiplier = (
             float(config.lagrange_multiplier_init) if config.cost_constraint_enabled else 0.0
+        )
+        self.learning_rate_scale = (
+            float(config.adaptive_lr_initial_scale) if config.adaptive_kl_learning_rate else 1.0
         )
 
     def imitate(
@@ -233,7 +249,8 @@ class PPOOptimizer:
                     enabled=self.amp_enabled,
                 ):
                     mean, values, new_agent_values, new_cost_value = self.model.forward_extended(
-                        batch.observation
+                        batch.observation,
+                        value_gradient_scale=config.critic_backbone_gradient_scale,
                     )
                     new_value = values[:, 0]
                     short_loss = short_value_loss(values, batch)
@@ -245,7 +262,9 @@ class PPOOptimizer:
                     approximate_kl = (((ratio - 1.0) - log_ratio) * mask_float).sum()
                     approximate_kl = approximate_kl / active_count
                     # Check before applying another update to a policy already outside the limit.
-                    if float(approximate_kl.detach()) > config.target_kl:
+                    if float(approximate_kl.detach()) > (
+                        config.target_kl * config.kl_early_stop_multiplier
+                    ):
                         stop_early = True
                         break
                     if hybrid:
@@ -387,6 +406,8 @@ class PPOOptimizer:
             )
 
         divisor = max(1, updates)
+        post_update_kl = self.rollout_kl(buffer, minibatch_size)
+        self._adapt_learning_rate(post_update_kl, stopped_early=stop_early)
         return PPOUpdateMetrics(
             policy_loss=totals["policy"] / divisor,
             value_loss=totals["value"] / divisor,
@@ -395,7 +416,7 @@ class PPOOptimizer:
             clip_fraction=totals["clip"] / divisor,
             grad_norm=totals["grad"] / divisor,
             epochs_completed=epochs_completed,
-            post_update_kl=self.rollout_kl(buffer, minibatch_size),
+            post_update_kl=post_update_kl,
             optimizer_steps=updates,
             imitation_loss=totals["imitation"] / divisor,
             short_value_loss=totals["short"] / divisor,
@@ -421,7 +442,28 @@ class PPOOptimizer:
             count += int(mask.sum())
         return total / max(1, count)
 
-    def set_progress(self, completed_steps: int, transition_fraction: float = 1.0) -> float:
+    def _adapt_learning_rate(self, post_update_kl: float, *, stopped_early: bool = False) -> None:
+        """Shrink or grow the learning-rate scale from the whole-batch post-update KL.
+
+        An update cut short by the per-minibatch KL check also shrinks the scale, so the
+        rate settles where every epoch and minibatch of the rollout fits in the KL budget.
+        """
+        config = self.config
+        if not config.adaptive_kl_learning_rate:
+            return
+        if stopped_early or post_update_kl > 2.0 * config.target_kl:
+            self.learning_rate_scale /= config.adaptive_lr_factor
+        elif post_update_kl < 0.5 * config.target_kl:
+            self.learning_rate_scale *= config.adaptive_lr_factor
+        self.learning_rate_scale = min(
+            config.adaptive_lr_max_scale,
+            max(config.adaptive_lr_min_scale, self.learning_rate_scale),
+        )
+
+    def set_progress(
+        self, completed_steps: int, transition_fraction: float = 1.0, *, adaptive: bool = True
+    ) -> float:
+        """Set the scheduled learning rate; `adaptive=False` ignores the KL-adaptive scale."""
         config = self.config
         if not config.anneal_learning_rate:
             learning_rate = config.learning_rate
@@ -433,23 +475,34 @@ class PPOOptimizer:
         learning_rate *= config.transition_learning_rate_scale + (
             1.0 - config.transition_learning_rate_scale
         ) * min(1.0, max(0.0, transition_fraction))
+        actor_rate = learning_rate * self.learning_rate_scale if adaptive else learning_rate
         for group in self.optimizer.param_groups:
-            group["lr"] = learning_rate
-        return learning_rate
+            group["lr"] = learning_rate if group.get("role") == "critic" else actor_rate
+        return actor_rate
 
     def state_dict(self) -> dict[str, object]:
         return {
             "optimizer": self.optimizer.state_dict(),
             "scaler": self.scaler.state_dict(),
             "lagrange_multiplier": self.lagrange_multiplier,
+            "learning_rate_scale": self.learning_rate_scale,
         }
 
     def load_state_dict(self, state: dict[str, object]) -> None:
-        self.optimizer.load_state_dict(state["optimizer"])
+        saved_groups = len(state["optimizer"]["param_groups"])  # type: ignore[index]
+        if saved_groups == len(self.optimizer.param_groups):
+            self.optimizer.load_state_dict(state["optimizer"])
+        else:
+            print(
+                f"warning: checkpoint optimizer has {saved_groups} parameter group(s), "
+                f"current has {len(self.optimizer.param_groups)}; Adam moments restart"
+            )
         if state.get("scaler"):
             self.scaler.load_state_dict(state["scaler"])
         if "lagrange_multiplier" in state:
             self.lagrange_multiplier = float(state["lagrange_multiplier"])
+        if "learning_rate_scale" in state and self.config.adaptive_kl_learning_rate:
+            self.learning_rate_scale = float(state["learning_rate_scale"])
 
 
 def action_imitation_loss(

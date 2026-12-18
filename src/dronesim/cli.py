@@ -179,6 +179,8 @@ def train_main() -> None:
     parser.add_argument("--device")
     parser.add_argument("--num-envs", type=int)
     parser.add_argument("--total-steps", type=int)
+    parser.add_argument("--seed", type=int, help="override the YAML seed for independent runs")
+    parser.add_argument("--run-dir", type=Path, help="override the YAML run_dir")
     initialization = parser.add_mutually_exclusive_group()
     initialization.add_argument("--resume", type=Path)
     initialization.add_argument(
@@ -193,6 +195,10 @@ def train_main() -> None:
         config = replace(config, num_envs=arguments.num_envs)
     if arguments.total_steps is not None:
         config = replace(config, ppo=replace(config.ppo, total_env_steps=arguments.total_steps))
+    if arguments.seed is not None:
+        config = replace(config, seed=arguments.seed)
+    if arguments.run_dir is not None:
+        config = replace(config, run_dir=str(arguments.run_dir))
     trainer = PPOTrainer(config)
 
     def request_stop(_signum: int, _frame: object) -> None:

@@ -126,6 +126,22 @@ class PPOConfig:
     lagrange_learning_rate: float = 0.05
     lagrange_multiplier_max: float = 10.0
     cost_value_loss_coefficient: float = 0.5
+    # KL-adaptive learning rate: after each PPO update, divide the learning-rate scale by
+    # adaptive_lr_factor when post-update KL exceeds 2 * target_kl and multiply it when KL
+    # falls below target_kl / 2. The scale multiplies the scheduled learning rate.
+    adaptive_kl_learning_rate: bool = False
+    adaptive_lr_factor: float = 1.5
+    adaptive_lr_initial_scale: float = 1.0
+    adaptive_lr_min_scale: float = 1e-3
+    adaptive_lr_max_scale: float = 1.0
+    # Fraction of the critic losses' gradient that reaches the shared actor backbone.
+    # 1.0 keeps the original joint update; 0.0 trains only the critic heads on detached
+    # features, so value fitting cannot move the policy.
+    critic_backbone_gradient_scale: float = 1.0
+    # Stop an update once a minibatch's KL exceeds this multiple of target_kl. 1.0 keeps the
+    # original rule; a looser stop lets the whole-batch KL (adaptive rate) govern instead
+    # of single noisy minibatches.
+    kl_early_stop_multiplier: float = 1.0
 
     def __post_init__(self) -> None:
         if (
@@ -138,6 +154,18 @@ class PPOConfig:
             <= 0
         ):
             raise ValueError("PPO sizes must be positive")
+        if self.adaptive_lr_factor <= 1.0:
+            raise ValueError("adaptive_lr_factor must be greater than 1")
+        if not (
+            0.0 < self.adaptive_lr_min_scale
+            <= self.adaptive_lr_initial_scale
+            <= self.adaptive_lr_max_scale
+        ):
+            raise ValueError("adaptive learning-rate scales must satisfy 0 < min <= initial <= max")
+        if self.kl_early_stop_multiplier < 1.0:
+            raise ValueError("kl_early_stop_multiplier must be at least 1")
+        if not 0.0 <= self.critic_backbone_gradient_scale <= 1.0:
+            raise ValueError("critic_backbone_gradient_scale must be in [0, 1]")
         if not 0.0 < self.gamma <= 1.0 or not 0.0 < self.gae_lambda <= 1.0:
             raise ValueError("gamma and gae_lambda must be in (0, 1]")
         if self.reward_scale <= 0:

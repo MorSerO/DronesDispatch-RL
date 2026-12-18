@@ -15,7 +15,7 @@ dronesim-benchmark-training --size small --stage 3 --num-envs 2 --rollout-steps 
 dronesim-train --size small
 ```
 
-基准命令只运行一次更新，不写正式训练断点。Small 使用 C0 到 C3、1 至 4 架机、20M 环境步预算。Large 使用 C0 到 C10、1 至 64 架机、400M 环境步预算。选择 Large 时将命令中的 `--size small` 改为 `--size large`，并使用 `artifacts/training/large` 里的断点。课程晋级仍要满足成功率要求，预算耗尽也可能停在较早的课程。先看断点实际达到的阶段，再解释跨阶段评测。训练完成后可执行以下命令。
+基准命令只运行一次更新，不写正式训练断点。Small 使用 C0 到 C3、1 至 4 架机、40M 环境步预算。Large 使用 C0 到 C10、1 至 64 架机、400M 环境步预算。选择 Large 时将命令中的 `--size small` 改为 `--size large`，并使用 `artifacts/training/large` 里的断点。课程晋级仍要满足成功率要求，预算耗尽也可能停在较早的课程。先看断点实际达到的阶段，再解释跨阶段评测。训练完成后可执行以下命令。
 
 ```bash
 dronesim-evaluate artifacts/training/small/checkpoints/final.pt --size small --stage 3 --episodes 128 --num-envs 16
@@ -37,14 +37,20 @@ Small 有 1,776,028 个参数，Large 有 22,652,896 个参数。地图 CNN 输�
 |团队 vs 混合逐机信用|`ppo.credit_assignment_mode` 取 `team` 或 `hybrid`|等预算对照见 `configs/ablation_small_team.yaml` 与 `configs/ablation_small_hybrid.yaml`；不预设哪种更优|
 |高分辨率局部感知|`model.local_obs_grid_size`（如 16）、`local_obs_radius_m`|直接从原始建筑/禁飞区几何采样 `[B,N,4,G,G]`，见 `configs/ablation_small_local_obs.yaml`|
 |拉格朗日安全约束|`model.cost_critic` 与 `ppo.cost_constraint_enabled`|独立约束 PPO 实验（`configs/ablation_small_constrained.yaml`），报告安全代价预算与效率权衡，不承诺零碰撞|
-|Small vs Large 规模效应|`configs/ablation_large_matched_small_curriculum.yaml`|与 `configs/ablation_small_team.yaml` 共享完全一致的 C0–C3 课程与 20M 预算|
+|Small vs Large 规模效应|`configs/ablation_large_matched_small_curriculum.yaml`|与 `configs/ablation_small_team.yaml` 共享完全一致的 C0–C3 课程与 40M 预算|
 |时限变化|从 C2 开始的 `min_deadline_fraction` 取 0.5 或 1|每条任务链独立抽取一个介于该值与 1 之间的系数，缩放生成到截止之间的时长，不改变航线、载荷和优先级|
 
 主价值使用 GAE，团队模式下 PPO 的策略优势只来自主价值；启用 `hybrid` 逐机信用分配后，优势为 `team_advantage_weight * A_team + agent_advantage_weight * A_agent`（两者分别在有效机掩码上归一化，个体碰撞/违规与因事故导致的未完成处罚仅归因于对应故障机）。辅助输出预测从当前动作开始未来 50 步（5 秒）内经过 reward_scale 缩放的未折扣回报之和，在真实终止（`terminated`）时截断，并在外部时间限制截断（`truncated`）覆盖窗口时自动屏蔽，避免截断边界污染辅助目标。外部截断对主价值、逐机价值和代价价值统一使用自动重置前的末状态估值做 bootstrap，同时阻断跨回合 GAE。价值预热时仍冻结共享表征。该模型没有跨步循环记忆。
 
 无梯度采样/推理阶段可开启 `model.cache_map_features=true` 缓存静态地图 CNN 特征（自动校验张量对象、张量版本、编码器参数版本与 AMP dtype，并在梯度开启、换图或参数更新时自动失效）。
 
-每个重新训练的消融条件使用独立的 YAML 和 `run_dir`；推理时输入屏蔽（`no_map`、`no_peers`、机号置换、优先级/截止时间互换）与重新训练消融在报告中严格区分（`ablation_type`）。正式实验建议至少使用 3 个独立训练种子、同一组隔离测试场景（保存 SHA-256 哈希），并使用 `dronesim.training.benchmark_suite.paired_difference_ci` 报告配对差值与 95% 置信区间。当前仓库未包含已跑完的 20M/400M 多种子正式训练结果，相关数值结论待长训验证。
+每个重新训练的消融条件使用独立的 YAML 和 `run_dir`；推理时输入屏蔽（`no_map`、`no_peers`、机号置换、优先级/截止时间互换）与重新训练消融在报告中严格区分（`ablation_type`）。正式实验建议至少使用 3 个独立训练种子、同一组隔离测试场景（保存 SHA-256 哈希），并使用 `dronesim.training.benchmark_suite.paired_difference_ci` 报告配对差值与 95% 置信区间。当前仓库未包含已跑完的 40M/400M 多种子正式训练结果，相关数值结论待长训验证。
+
+`dronesim-train` 可用 `--seed` 和 `--run-dir` 覆盖 YAML 中的种子和输出目录，生效配置写入 `run_dir/config.json`。多配置、多种子训练用批量脚本依次执行，每组写入 `artifacts/sweeps/<配置名>/seed-<种子>`。已达到预算的组合会跳过，中断的组合从最新断点继续：
+
+```bash
+python examples/run_sweep.py --configs configs/ablation_small_team.yaml configs/ablation_small_ippo.yaml --seeds 42 43 44 --device cuda:0
+```
 
 ## 公平容量仲裁、安全风险与扰动开关
 

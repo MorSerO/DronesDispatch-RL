@@ -35,7 +35,11 @@ class PPOTrainer:
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         self.writer = SummaryWriter(self.run_dir / "tensorboard")
         self.metrics_path = self.run_dir / "metrics.jsonl"
-        self.model = CloudBrainActorCritic(config.model).to(self.device)
+        # Record the effective configuration (after CLI overrides) for reproducibility.
+        (self.run_dir / "config.json").write_text(
+            json.dumps(config.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        self.model =CloudBrainActorCritic(config.model).to(self.device)
         self.ppo = PPOOptimizer(self.model, config.ppo, self.device)
         self.teacher = RuleBasedController()
         self.global_steps = 0
@@ -90,7 +94,7 @@ class PPOTrainer:
             warming_critic = not teacher_mode and self.critic_warmup_remaining > 0
             transition = self._transition_fraction()
             learning_rate = self.ppo.set_progress(
-                self.global_steps, 1.0 if teacher_mode else transition
+                self.global_steps, 1.0 if teacher_mode else transition, adaptive=not teacher_mode
             )
             rollout_started = time.perf_counter()
             if teacher_mode:
@@ -612,6 +616,7 @@ class PPOTrainer:
             "critic_warmup_remaining": self.critic_warmup_remaining,
             "completed_episodes": len(self.recent_success),
             "learning_rate": learning_rate,
+            "learning_rate_scale": self.ppo.learning_rate_scale,
             "recent_success": success,
             "recent_collision": collision,
             "recent_lateness": lateness,
@@ -843,6 +848,12 @@ class PPOTrainer:
             raise ValueError(
                 "Legacy checkpoint: use --warm-start to retrain with student validation"
             )
+        saved_seed = state.get("config", {}).get("seed")
+        if saved_seed is not None and int(saved_seed) != self.config.seed:
+            print(
+                f"warning: resuming a seed={saved_seed} checkpoint with seed={self.config.seed}; "
+                "training maps will differ from the original run"
+            )
         self.model.load_policy_weights(state["model"])
         self.model.constrain_action_std()
         self.ppo.load_state_dict(state["ppo"])
@@ -872,7 +883,8 @@ class PPOTrainer:
         self._reset_episode_tracking()
         torch.set_rng_state(state["torch_rng"].cpu())
         if state.get("cuda_rng") is not None and torch.cuda.is_available():
-            torch.cuda.set_rng_state_all(state["cuda_rng"])
+            # map_location moves the saved states onto the GPU; the setter needs CPU bytes.
+            torch.cuda.set_rng_state_all([rng.cpu() for rng in state["cuda_rng"]])
 
     def warm_start(self, path: str | Path) -> None:
         """Reuse actor weights with fresh optimizer, exploration, counters and gate."""

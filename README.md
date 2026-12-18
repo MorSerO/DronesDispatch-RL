@@ -6,7 +6,7 @@ DroneSim 用集中式 Transformer-PPO 控制城市低空配送机队。两种规
 
 | 训练预设 | 参数量 | 宽度 / 层数 / 注意力头 | 课程范围 | 环境步预算 | 训练目录 |
 |---|---:|---:|---|---:|---|
-| [Small](configs/train_small.yaml) | 1,776,028 | 128 / 3 / 4 | C0–C3，1–4 机 | 20M | `artifacts/training/small` |
+| [Small](configs/train_small.yaml) | 1,776,028 | 128 / 3 / 4 | C0–C3，1–4 机 | 40M | `artifacts/training/small` |
 | [Large](configs/train_large.yaml) | 22,652,896 | 512 / 6 / 8 | C0–C10，1–64 机 | 400M | `artifacts/training/large` |
 
 在仓库根目录安装后，按需要选择一条训练命令。两者可以独立从头训练。
