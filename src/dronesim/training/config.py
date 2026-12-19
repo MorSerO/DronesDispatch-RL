@@ -230,6 +230,10 @@ class CurriculumStage:
     teacher_eval_interval_steps: int = 100_000
     teacher_map_refresh_interval_steps: int = 65_536
     teacher_min_control_probability: float = 0.2
+    # "rule" = RuleBasedController; "planner" = SpatioTemporalPlannerController(replan=True).
+    teacher: str = "rule"
+    # Student score required to remove the teacher; 0 uses success_threshold.
+    teacher_success_threshold: float = 0.0
     min_deadline_fraction: float = 1.0
 
     def __post_init__(self) -> None:
@@ -262,6 +266,10 @@ class CurriculumStage:
             raise ValueError("min_deadline_fraction must be in (0, 1]")
         if not 0.0 < self.success_threshold <= 1.0:
             raise ValueError("success_threshold must be in (0, 1]")
+        if self.teacher not in ("rule", "planner"):
+            raise ValueError("teacher must be 'rule' or 'planner'")
+        if not 0.0 <= self.teacher_success_threshold <= 1.0:
+            raise ValueError("teacher_success_threshold must be in [0, 1]")
         if (
             self.teacher_eval_interval_steps <= 0
             or self.teacher_map_refresh_interval_steps <= 0

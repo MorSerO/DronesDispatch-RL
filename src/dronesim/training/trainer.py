@@ -14,6 +14,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from dronesim.sim.baseline import RuleBasedController
+from dronesim.sim.planners import EnvController, SpatioTemporalPlannerController
 from dronesim.training.buffer import RolloutBuffer, TeacherBuffer
 from dronesim.training.config import (
     TrainingConfig,
@@ -41,7 +42,7 @@ class PPOTrainer:
         )
         self.model =CloudBrainActorCritic(config.model).to(self.device)
         self.ppo = PPOOptimizer(self.model, config.ppo, self.device)
-        self.teacher = RuleBasedController()
+        self._teachers: dict[str, EnvController] = {}
         self.global_steps = 0
         self.update_index = 0
         self.stage_index = 0
@@ -180,6 +181,18 @@ class PPOTrainer:
         stage = self.config.curriculum[self.stage_index]
         return stage.teacher_env_steps > 0 and not self.teacher_completed
 
+    @property
+    def teacher(self) -> EnvController:
+        """The controller that labels states in the current curriculum stage."""
+        name = self.config.curriculum[self.stage_index].teacher
+        if name not in self._teachers:
+            self._teachers[name] = (
+                SpatioTemporalPlannerController(replan=True, grid_resolution=48)
+                if name == "planner"
+                else RuleBasedController()
+            )
+        return self._teachers[name]
+
     def _transition_fraction(self) -> float:
         if not self.config.ppo.transition_env_steps:
             return 1.0
@@ -214,12 +227,15 @@ class PPOTrainer:
         if score > self.best_student_score:
             self.best_student_score = score
             self.save_checkpoint(self.checkpoint_dir / "best-student.pt")
+        threshold = stage.success_threshold
+        if teacher_mode and stage.teacher_success_threshold:
+            threshold = stage.teacher_success_threshold
         print(
             f"student_evaluated steps={self.global_steps:,} "
             + " ".join(f"{key}={value:.3f}" for key, value in self.student_evaluation.items())
-            + f" threshold={stage.success_threshold:.3f}"
+            + f" threshold={threshold:.3f}"
         )
-        return teacher_mode and score >= stage.success_threshold
+        return teacher_mode and score >= threshold
 
     @torch.no_grad()
     def _evaluate_student(self) -> dict[str, float]:

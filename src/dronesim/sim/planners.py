@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import weakref
 from typing import Protocol
 
 import torch
@@ -150,11 +151,80 @@ def _astar_2d(
     return waypoints
 
 
+def _clearance_costs(map_data: MapData, grid_n: int, clearance_m: float) -> list[float]:
+    """Per-cell traversal cost that rises smoothly near obstacles and the map boundary.
+
+    Every building counts regardless of height: climbing and descending aircraft are
+    below cruise altitude. Cells touching an obstacle stay traversable at a prohibitive
+    cost so that a drone starting inside the clearance margin still gets a way out.
+    """
+    bounds = map_data.bounds
+    dx = (bounds.x_max - bounds.x_min) / grid_n
+    dy = (bounds.y_max - bounds.y_min) / grid_n
+    contact = 3.0
+    costs: list[float] = []
+    for iy in range(grid_n):
+        cy = bounds.y_min + (iy + 0.5) * dy
+        for ix in range(grid_n):
+            cx = bounds.x_min + (ix + 0.5) * dx
+            distance = min(
+                (
+                    math.hypot(
+                        max(b.x_min - cx, 0.0, cx - b.x_max), max(b.y_min - cy, 0.0, cy - b.y_max)
+                    )
+                    for b in map_data.buildings
+                ),
+                default=float("inf"),
+            )
+            if distance < contact or _point_near_nfz(cx, cy, map_data, contact):
+                costs.append(200.0)
+                continue
+            cost = 1.0
+            if distance < clearance_m:
+                cost += 8.0 * (1.0 - distance / clearance_m)
+            edge = min(cx - bounds.x_min, bounds.x_max - cx, cy - bounds.y_min, bounds.y_max - cy)
+            if edge < 6.0 or _point_near_nfz(cx, cy, map_data, clearance_m):
+                cost += 4.0
+            costs.append(cost)
+    return costs
+
+
+def _next_cells(costs: list[float], grid_n: int, goal: int) -> list[int]:
+    """Dijkstra from the goal: for every cell, the neighbor on its cheapest route there."""
+    best = [float("inf")] * (grid_n * grid_n)
+    following = list(range(grid_n * grid_n))
+    best[goal] = 0.0
+    heap = [(0.0, goal)]
+    while heap:
+        cost, cell = heapq.heappop(heap)
+        if cost > best[cell]:
+            continue
+        cy, cx = divmod(cell, grid_n)
+        for oy in (-1, 0, 1):
+            for ox in (-1, 0, 1):
+                nx, ny = cx + ox, cy + oy
+                if (ox == 0 and oy == 0) or not (0 <= nx < grid_n and 0 <= ny < grid_n):
+                    continue
+                neighbor = ny * grid_n + nx
+                length = 1.4142 if ox and oy else 1.0
+                candidate = cost + length * 0.5 * (costs[cell] + costs[neighbor])
+                if candidate < best[neighbor]:
+                    best[neighbor] = candidate
+                    following[neighbor] = cell
+                    heapq.heappush(heap, (candidate, neighbor))
+    return following
+
+
 class SpatioTemporalPlannerController:
     """A* obstacle-aware path planner paired with 3D CPA spatio-temporal deconfliction.
 
     Uses only the scenario map geometry and fleet kinematic state at the same 10 Hz
     control rate as learned policies. Intended as a strong non-RL planning baseline.
+
+    With `replan=True` the route is looked up from the drone's current position at every
+    step instead of being fixed when the task starts. The action then depends only on the
+    current state, which is what a teacher labeling student-visited states needs; the
+    default keeps the published baseline behavior.
     """
 
     def __init__(
@@ -167,6 +237,7 @@ class SpatioTemporalPlannerController:
         cpa_horizon_s: float = 4.0,
         cpa_horizontal_margin_m: float = 14.0,
         cpa_vertical_margin_m: float = 8.0,
+        replan: bool = False,
     ) -> None:
         self.cruise_altitude = cruise_altitude
         self.cruise_speed = cruise_speed
@@ -178,8 +249,15 @@ class SpatioTemporalPlannerController:
         self._grid_cache: dict[int, list[list[bool]]] = {}
         self._route_cache: dict[tuple[int, int, int], list[tuple[float, float]]] = {}
         self._waypoint_cursor: dict[tuple[int, int, int], int] = {}
+        self.replan = replan
+        self._field_env: weakref.ref[TensorDroneEnv] | None = None
+        self._cost_cache: dict[int, list[float]] = {}
+        self._field_cache: dict[tuple[int, int], list[int]] = {}
 
     def reset_cache(self) -> None:
+        self._field_env = None
+        self._cost_cache.clear()
+        self._field_cache.clear()
         self._grid_cache.clear()
         self._route_cache.clear()
         self._waypoint_cursor.clear()
@@ -210,8 +288,48 @@ class SpatioTemporalPlannerController:
             self._waypoint_cursor[route_key] = 0
         return self._route_cache[route_key]
 
+    def _replanned_waypoint(
+        self,
+        env: TensorDroneEnv,
+        env_idx: int,
+        xy: tuple[float, float],
+        goal_xy: tuple[float, float],
+    ) -> tuple[float, float]:
+        """First point at least 8 m ahead on the cheapest route from the current position."""
+        bounds = env.scenarios[env_idx].map_data.bounds
+        grid_n = self.grid_resolution
+        dx = (bounds.x_max - bounds.x_min) / grid_n
+        dy = (bounds.y_max - bounds.y_min) / grid_n
+
+        def cell_of(point: tuple[float, float]) -> int:
+            ix = max(0, min(grid_n - 1, int((point[0] - bounds.x_min) / dx)))
+            iy = max(0, min(grid_n - 1, int((point[1] - bounds.y_min) / dy)))
+            return iy * grid_n + ix
+
+        goal = cell_of(goal_xy)
+        if env_idx not in self._cost_cache:
+            self._cost_cache[env_idx] = _clearance_costs(
+                env.scenarios[env_idx].map_data, grid_n, self.obstacle_clearance_m
+            )
+        field = self._field_cache.get((env_idx, goal))
+        if field is None:
+            field = _next_cells(self._cost_cache[env_idx], grid_n, goal)
+            self._field_cache[(env_idx, goal)] = field
+        cell = cell_of(xy)
+        while cell != goal:
+            cell = field[cell]
+            iy, ix = divmod(cell, grid_n)
+            point = (bounds.x_min + (ix + 0.5) * dx, bounds.y_min + (iy + 0.5) * dy)
+            if cell != goal and math.hypot(point[0] - xy[0], point[1] - xy[1]) >= 8.0:
+                return point
+        return goal_xy
+
     @torch.no_grad()
     def act(self, env: TensorDroneEnv) -> Tensor:
+        if self.replan and (self._field_env is None or self._field_env() is not env):
+            # Fields are keyed by environment index, so they never outlive their maps.
+            self.reset_cache()
+            self._field_env = weakref.ref(env)
         device = env.device
         dtype = env.maps.bounds.dtype
         positions = env.positions.detach().cpu()
@@ -242,18 +360,21 @@ class SpatioTemporalPlannerController:
                 gx, gy, gz = float(targets[b, i, 0]), float(targets[b, i, 1]), float(
                     targets[b, i, 2]
                 )
-                t_idx = int(task_index[b, i])
-                route = self._get_route(env, b, i, t_idx, (px, py), (gx, gy))
-                route_key = (map_key, i, t_idx)
-                cursor = self._waypoint_cursor.get(route_key, 0)
-                while cursor < len(route) - 1:
+                if self.replan:
+                    wx, wy = self._replanned_waypoint(env, b, (px, py), (gx, gy))
+                else:
+                    t_idx = int(task_index[b, i])
+                    route = self._get_route(env, b, i, t_idx, (px, py), (gx, gy))
+                    route_key = (map_key, i, t_idx)
+                    cursor = self._waypoint_cursor.get(route_key, 0)
+                    while cursor < len(route) - 1:
+                        wx, wy = route[cursor]
+                        if math.hypot(wx - px, wy - py) < 8.0:
+                            cursor += 1
+                        else:
+                            break
+                    self._waypoint_cursor[route_key] = cursor
                     wx, wy = route[cursor]
-                    if math.hypot(wx - px, wy - py) < 8.0:
-                        cursor += 1
-                    else:
-                        break
-                self._waypoint_cursor[route_key] = cursor
-                wx, wy = route[cursor]
                 dist_goal = math.hypot(gx - px, gy - py)
                 dx, dy = wx - px, wy - py
                 dist_wp = math.hypot(dx, dy)

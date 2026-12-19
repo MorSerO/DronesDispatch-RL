@@ -100,6 +100,13 @@ curriculum:
     min_env_steps: 2000000
     promotion_hold_steps: 500000
     max_env_steps: 6000000
+    # C0 没有建筑，学生进入 C1 时不会利用建筑信息。先由逐步重规划的规划器示范单机避障，
+    # 达到本级门槛后撤除；C2 起的多机阶段没有教师，起飞协调仍由 PPO 自行学习。
+    teacher: planner
+    teacher_env_steps: 1000000
+    teacher_eval_interval_steps: 100000
+    teacher_map_refresh_interval_steps: 65536
+    teacher_min_control_probability: 0.2
 
   - name: C2_pair_sparse
     map_size: 250

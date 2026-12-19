@@ -21,7 +21,13 @@ def test_preset_policy_and_curriculum(size, params, max_fleet, layers, width, he
     assert cfg.curriculum[-1].drones == max_fleet
     assert cfg.curriculum[0].teacher_env_steps == 1_000_000
     assert cfg.curriculum[0].success_threshold == 0.97
-    assert all(s.teacher_env_steps == 0 for s in cfg.curriculum[1:])
+    assert cfg.curriculum[0].teacher == "rule"
+    if size == "small":
+        # Single-drone obstacle avoidance is demonstrated; multi-drone stages never are.
+        assert cfg.curriculum[1].teacher == "planner"
+        assert cfg.curriculum[1].teacher_env_steps == 1_000_000
+        assert cfg.curriculum[1].drones == 1
+    assert all(s.teacher_env_steps == 0 for s in cfg.curriculum if s.drones > 1)
     assert all(s.min_deadline_fraction == 0.5 for s in cfg.curriculum[2:])
     assert cfg.ppo.critic_warmup_updates == 8
     assert cfg.ppo.transition_imitation_coefficient > 0
