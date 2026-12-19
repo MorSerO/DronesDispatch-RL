@@ -38,7 +38,7 @@ class PPOTrainer:
         self.writer = SummaryWriter(self.run_dir / "tensorboard")
         self.metrics_path = self.run_dir / "metrics.jsonl"
         self.teacher_failure_path = self.run_dir / "teacher_failed.json"
-        self.model =CloudBrainActorCritic(config.model).to(self.device)
+        self.model = CloudBrainActorCritic(config.model).to(self.device)
         self.ppo = PPOOptimizer(self.model, config.ppo, self.device)
         self._teachers: dict[str, EnvController] = {}
         self.global_steps = 0
@@ -736,7 +736,9 @@ class PPOTrainer:
             self.promotion_qualification_steps = 0
         if self.promotion_qualification_steps >= stage.promotion_hold_steps:
             return "sustained_quality"
-        if stage.max_env_steps > 0 and self.stage_steps >= stage.max_env_steps:
+        # Teacher steps have their own limit; counting them here could promote a student
+        # that has had little or no autonomous training.
+        if stage.max_env_steps > 0 and self.ppo_stage_steps >= stage.max_env_steps:
             return "safety_limit"
         return None
 

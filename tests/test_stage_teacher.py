@@ -186,3 +186,17 @@ def test_teacher_limit_stops_only_an_unqualified_student(tmp_path, monkeypatch, 
 def test_invalid_teacher_settings_are_rejected(options):
     with pytest.raises(ValueError):
         replace(C1, **options)
+
+
+def test_stage_cap_counts_only_autonomous_steps(tmp_path):
+    config = _config(tmp_path / "run", min_env_steps=1, max_env_steps=10)
+    last = replace(config.curriculum[1], name="third")
+    trainer = PPOTrainer(replace(config, curriculum=(*config.curriculum, last)))
+    trainer.stage_index = 1
+    trainer.teacher_completed = True
+    trainer.stage_steps = 50  # mostly demonstration
+    trainer.ppo_stage_steps = 9
+    assert trainer._assess_curriculum(batch_steps=2) is None
+    trainer.ppo_stage_steps = 10
+    assert trainer._assess_curriculum(batch_steps=2) == "safety_limit"
+    _close(trainer)

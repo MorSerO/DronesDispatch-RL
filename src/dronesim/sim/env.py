@@ -403,7 +403,10 @@ class TensorDroneEnv:
         self.best_task_cost = torch.where(
             active_task_drone & meaningful_activity, navigation_after, self.best_task_cost
         )
-        stagnation_eligible = active_task_drone & ~capacity_blocked
+        # Waiting on the pad is never stagnation, whether the policy chose it or capacity forced
+        # it: holding a launch is a decision under study. Time, overdue and unfinished-task
+        # costs still apply, and hovering in the air is still charged.
+        stagnation_eligible = active_task_drone & ~capacity_blocked & ~policy_wait
         self.stationary_time = torch.where(
             stagnation_eligible & ~meaningful_activity,
             self.stationary_time + self.dt,

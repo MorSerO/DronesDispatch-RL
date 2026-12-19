@@ -65,7 +65,7 @@ ppo:
   log_interval_updates: 1
 
 # 每次 PPO 更新都考核最近 200 个 episode。成功率连续满足 promotion_hold_steps 才晋级；
-# 跌破阈值会清零连续计数。max_env_steps=0 表示不按固定预算强制晋级。
+# 跌破阈值会清零连续计数。max_env_steps 只计自主训练步数，0 表示不按固定预算强制晋级。
 curriculum:
   - name: C0_wait_liftoff
     map_size: 120

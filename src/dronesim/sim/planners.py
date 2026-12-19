@@ -357,7 +357,9 @@ class SpatioTemporalPlannerController:
                     following = field[waypoint]
                     wy, wx = divmod(waypoint, grid_n)
                     reached = math.hypot((wx - sx) * dx, (wy - sy) * dy) >= 8.0
-                    if reached and not _line_is_clear(distances, grid_n, start, following):
+                    if following == waypoint or (
+                        reached and not _line_is_clear(distances, grid_n, start, following)
+                    ):
                         break
                     waypoint = following
             self._replan_cache[(env_idx, goal, start)] = waypoint

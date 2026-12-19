@@ -1,4 +1,4 @@
-# Equal-budget ablation: Team-only PPO on Small (128 x 3, C0-C3, 20M steps)
+# Equal-budget ablation: Team-only PPO on Small (128 x 3, C0-C3, 40M steps)
 seed: 42
 device: auto
 num_envs: 64

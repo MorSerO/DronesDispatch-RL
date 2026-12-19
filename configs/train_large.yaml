@@ -47,6 +47,8 @@ ppo:
   transition_imitation_coefficient: 0.5
   max_grad_norm: 0.5
   target_kl: 0.025
+  # 注意：Small 的 PPO 稳定性修复（KL 自适应学习率、限制价值梯度、放宽提前停止、FP32）
+  # 尚未在 Large 上启用或验证。长训练前先参照 train_small.yaml 和 TRAINING_DIAGNOSIS.md 第 7 节。
   normalize_advantages: true
   anneal_learning_rate: true
   mixed_precision: true
@@ -55,7 +57,7 @@ ppo:
   log_interval_updates: 1
 
 # 每次 PPO 更新都考核最近 200 个 episode。成功率连续满足 promotion_hold_steps 才晋级；
-# 跌破阈值会清零连续计数。max_env_steps=0 表示不按固定预算强制晋级。
+# 跌破阈值会清零连续计数。max_env_steps 只计自主训练步数，0 表示不按固定预算强制晋级。
 curriculum:
   - name: C0_wait_liftoff
     map_size: 120

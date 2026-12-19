@@ -80,8 +80,15 @@ def main() -> None:
     reports: dict[str, Any] = {}
     rule = RuleBasedController()
     planner = SpatioTemporalPlannerController()
+    # Strongest planning baseline: replans from the current state and avoids every building.
+    # Same settings as the C1 teacher; the fixed-route planner stays for comparison.
+    replanner = SpatioTemporalPlannerController(replan=True, grid_resolution=48)
 
-    for name, ctrl in (("rule_based", rule), ("spatio_temporal_planner", planner)):
+    for name, ctrl in (
+        ("rule_based", rule),
+        ("spatio_temporal_planner", planner),
+        ("replanning_planner", replanner),
+    ):
         reports[name] = evaluate_controller_detailed(
             ctrl,
             scenarios,
