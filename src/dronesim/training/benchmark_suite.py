@@ -150,19 +150,19 @@ def swap_task_attribute(
     """Swap priority or deadline values between two drones' head tasks for causal ablations."""
     if field not in ("priority", "deadline"):
         raise ValueError("field must be 'priority' or 'deadline'")
-    val_a = next((getattr(t, field) for t in scenario.tasks if t.drone_id == drone_a), None)
-    val_b = next((getattr(t, field) for t in scenario.tasks if t.drone_id == drone_b), None)
-    if val_a is None or val_b is None:
+    # A drone's chain runs in listed order, so its first listed task is the head. Later legs
+    # keep their own values; changing them too would add a second, unintended intervention.
+    heads = [
+        next((i for i, t in enumerate(scenario.tasks) if t.drone_id == drone), None)
+        for drone in (drone_a, drone_b)
+    ]
+    if heads[0] is None or heads[1] is None:
         return scenario
-    new_tasks = []
-    for t in scenario.tasks:
-        if t.drone_id == drone_a:
-            new_tasks.append(replace(t, **{field: val_b}))
-        elif t.drone_id == drone_b:
-            new_tasks.append(replace(t, **{field: val_a}))
-        else:
-            new_tasks.append(t)
-    return replace(scenario, tasks=tuple(new_tasks))
+    tasks = list(scenario.tasks)
+    head_a, head_b = tasks[heads[0]], tasks[heads[1]]
+    tasks[heads[0]] = replace(head_a, **{field: getattr(head_b, field)})
+    tasks[heads[1]] = replace(head_b, **{field: getattr(head_a, field)})
+    return replace(scenario, tasks=tuple(tasks))
 
 
 @torch.no_grad()

@@ -186,6 +186,11 @@ def train_main() -> None:
     initialization.add_argument(
         "--warm-start", type=Path, help="reuse policy weights with fresh training and student gate"
     )
+    parser.add_argument(
+        "--allow-config-change",
+        action="store_true",
+        help="let --resume branch a new experiment from a checkpoint with other settings",
+    )
     parser.add_argument("--max-updates", type=int)
     arguments = parser.parse_args()
     config = load_training_config(_config_path(arguments))
@@ -209,7 +214,9 @@ def train_main() -> None:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, request_stop)
     if arguments.resume is not None:
-        trainer.load_checkpoint(arguments.resume)
+        trainer.load_checkpoint(
+            arguments.resume, allow_config_change=arguments.allow_config_change
+        )
     elif arguments.warm_start is not None:
         trainer.warm_start(arguments.warm_start)
     trainer.train(max_updates=arguments.max_updates)

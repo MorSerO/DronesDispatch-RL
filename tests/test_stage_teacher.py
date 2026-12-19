@@ -1,11 +1,20 @@
 """Per-stage teachers: the replanning planner, trainer selection and the removal gate."""
 
+import json
+import math
 from dataclasses import replace
 
 import pytest
 import torch
 
-from dronesim.sim import RuleBasedController, SpatioTemporalPlannerController
+from dronesim.maps import Building, MapBounds, MapData, Pad
+from dronesim.sim import (
+    FleetScenario,
+    RuleBasedController,
+    SpatioTemporalPlannerController,
+    TensorDroneEnv,
+    TransportTask,
+)
 from dronesim.training.config import (
     CurriculumStage,
     ModelConfig,
@@ -64,6 +73,36 @@ def test_replanning_teacher_completes_single_drone_maps_with_buildings():
     assert env.metrics()["success_rate"].min() == 1.0
 
 
+@pytest.mark.parametrize("blocked", [False, True])
+def test_teacher_only_detours_when_an_obstacle_is_in_the_way(blocked):
+    """Same flight, same tall building: beside the route it must not bend the path at all."""
+    south = 85.0 if blocked else 30.0
+    map_data = MapData(
+        bounds=MapBounds(0.0, 0.0, 180.0, 180.0),
+        buildings=(Building(85.0, south, 95.0, south + 10.0, 90.0),),
+        pads=(Pad(0, 20.0, 90.0), Pad(1, 160.0, 93.0)),
+    )
+    scenario = FleetScenario(
+        map_data=map_data, drone_pad_ids=(0,),
+        tasks=(TransportTask(0, 0, 1, deadline=170.0, drone_id=0),),
+    )
+    env = TensorDroneEnv([scenario], device="cpu")
+    env.reset(0)
+    teacher = _teacher()
+    bends = []
+    for _ in range(1200):
+        action = teacher.act(env)
+        dx, dy = (env.target_positions[0, 0, :2] - env.positions[0, 0, :2]).tolist()
+        if float(env.positions[0, 0, 2]) > 1.0 and math.hypot(dx, dy) > 25.0:
+            error = float(action[0, 0, 0]) - math.atan2(dy, dx)
+            bends.append(abs(math.degrees(math.atan2(math.sin(error), math.cos(error)))))
+        if env.step(action)[2].all():
+            break
+    assert float(env.metrics()["success_rate"][0]) == 1.0
+    assert len(bends) > 50
+    assert (max(bends) > 10.0) if blocked else (max(bends) < 0.1)
+
+
 def test_default_planner_keeps_the_fixed_route_baseline():
     assert SpatioTemporalPlannerController().replan is False
 
@@ -118,7 +157,32 @@ def test_teacher_gate_can_differ_from_the_promotion_threshold(tmp_path, monkeypa
     _close(trainer)
 
 
-@pytest.mark.parametrize("options", [{"teacher": "expert"}, {"teacher_success_threshold": 1.5}])
+@pytest.mark.parametrize("score", [0.5, 1.0])
+def test_teacher_limit_stops_only_an_unqualified_student(tmp_path, monkeypatch, score):
+    config = _config(tmp_path / "run")
+    first = replace(config.curriculum[0], teacher_max_env_steps=4)
+    trainer = PPOTrainer(replace(config, curriculum=(first,)))
+    monkeypatch.setattr(trainer, "_evaluate_student", lambda: {"student": score})
+    trainer.train()
+    failure = tmp_path / "run" / "teacher_failed.json"
+    if score < first.success_threshold:
+        assert not trainer.teacher_completed and trainer.stage_index == 0
+        assert trainer.global_steps == 4  # the limit, not the 16-step budget
+        assert json.loads(failure.read_text())["best_student_score"] == score
+        assert (tmp_path / "run" / "checkpoints" / "best-student.pt").exists()
+    else:
+        assert trainer.teacher_completed and trainer.global_steps == 16
+        assert not failure.exists()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"teacher": "expert"},
+        {"teacher_success_threshold": 1.5},
+        {"teacher_env_steps": 10, "teacher_max_env_steps": 10},
+    ],
+)
 def test_invalid_teacher_settings_are_rejected(options):
     with pytest.raises(ValueError):
         replace(C1, **options)

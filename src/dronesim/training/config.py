@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+import json
+from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -234,6 +235,8 @@ class CurriculumStage:
     teacher: str = "rule"
     # Student score required to remove the teacher; 0 uses success_threshold.
     teacher_success_threshold: float = 0.0
+    # Stop the run if the student has not passed by this many stage steps; 0 disables the limit.
+    teacher_max_env_steps: int = 0
     min_deadline_fraction: float = 1.0
 
     def __post_init__(self) -> None:
@@ -270,6 +273,8 @@ class CurriculumStage:
             raise ValueError("teacher must be 'rule' or 'planner'")
         if not 0.0 <= self.teacher_success_threshold <= 1.0:
             raise ValueError("teacher_success_threshold must be in [0, 1]")
+        if self.teacher_max_env_steps and self.teacher_max_env_steps <= self.teacher_env_steps:
+            raise ValueError("teacher_max_env_steps must exceed teacher_env_steps or be 0")
         if (
             self.teacher_eval_interval_steps <= 0
             or self.teacher_map_refresh_interval_steps <= 0
@@ -351,6 +356,57 @@ def _extract_sim_section(data: dict[str, Any], name: str) -> dict[str, Any]:
     if not isinstance(section, dict):
         raise ValueError(f"training config '{name}' section must be a mapping")
     return section
+
+
+# Settings that change where or how often a run reports, not what it learns.
+_OPERATIONAL_KEYS = frozenset(
+    {
+        "device", "run_dir", "ppo.total_env_steps", "ppo.checkpoint_interval_steps",
+        "ppo.log_interval_updates",
+    }
+)
+
+
+def config_differences(saved: dict[str, Any], current: TrainingConfig) -> list[str]:
+    """Settings that would make `current` a different experiment from the `saved` one.
+
+    Settings missing from an older saved configuration are read as their defaults, because
+    every new option is introduced with a default that keeps the earlier behavior.
+    """
+
+    def defaults(cls: type) -> dict[str, Any]:
+        return {f.name: f.default for f in fields(cls) if f.default is not MISSING}
+
+    def flatten(value: Any, prefix: str = "") -> dict[str, Any]:
+        if isinstance(value, dict):
+            items = value.items()
+        elif isinstance(value, list) and value and isinstance(value[0], dict):
+            items = ((f"{i}({v.get('name', '')})", v) for i, v in enumerate(value))
+        else:
+            return {prefix: value}
+        flat: dict[str, Any] = {}
+        for key, item in items:
+            flat.update(flatten(item, f"{prefix}.{key}" if prefix else str(key)))
+        return flat
+
+    filled = {**defaults(TrainingConfig), **saved}
+    for name, cls in (
+        ("model", ModelConfig), ("ppo", PPOConfig),
+        ("reward", RewardConfig), ("perturbation", PerturbationConfig),
+    ):
+        filled[name] = {**defaults(cls), **saved.get(name, {})}
+    filled["curriculum"] = [
+        {**defaults(CurriculumStage), **stage} for stage in saved.get("curriculum", ())
+    ]
+    # A JSON round trip makes tuples and lists compare equal.
+    old = flatten(json.loads(json.dumps(filled)))
+    new = flatten(json.loads(json.dumps(current.to_dict())))
+    missing = "(absent)"
+    return [
+        f"{key}: {old.get(key, missing)} -> {new.get(key, missing)}"
+        for key in sorted(old.keys() | new.keys())
+        if key not in _OPERATIONAL_KEYS and old.get(key, missing) != new.get(key, missing)
+    ]
 
 
 def load_training_config(path: str | Path) -> TrainingConfig:

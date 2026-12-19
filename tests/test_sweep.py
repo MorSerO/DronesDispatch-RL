@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from dronesim import cli
-from dronesim.training.config import load_training_config
+from dronesim.training.config import config_differences, load_training_config
 
 _SWEEP_PATH = Path(__file__).resolve().parents[1] / "examples" / "run_sweep.py"
 _spec = importlib.util.spec_from_file_location("run_sweep", _SWEEP_PATH)
@@ -54,8 +54,8 @@ def test_trainer_writes_effective_config(tmp_path):
         ppo=replace(base.ppo, rollout_steps=64, total_env_steps=128, mixed_precision=False),
     )
     trainer = PPOTrainer(config)
-    trainer.writer.close()
-    trainer.env.close()
+    assert not (tmp_path / "run" / "config.json").exists()
+    trainer.train(max_updates=0, save_final_checkpoint=False)
     saved = json.loads((tmp_path / "run" / "config.json").read_text(encoding="utf-8"))
     assert saved["seed"] == 123
     assert saved["ppo"]["total_env_steps"] == 128
@@ -145,3 +145,81 @@ def test_build_command_passes_overrides(budget):
     assert command[command.index("--seed") + 1] == "5"
     assert command[command.index("--resume") + 1] == "ck.pt"
     assert ("--total-steps" in command) == (budget is not None)
+
+
+def test_config_differences_reads_missing_settings_as_defaults_and_ignores_reporting():
+    from dataclasses import replace
+
+    config = load_training_config("configs/train_small.yaml")
+    saved = json.loads(json.dumps(config.to_dict()))
+    assert config_differences(saved, config) == []
+    moved = replace(config, device="cpu", run_dir="x", ppo=replace(config.ppo, total_env_steps=9))
+    assert config_differences(saved, moved) == []
+    assert config_differences(saved, replace(config, seed=1)) == ["seed: 42 -> 1"]
+    for stage in saved["curriculum"]:
+        for key in ("teacher", "teacher_success_threshold", "teacher_max_env_steps"):
+            del stage[key]
+    saved["curriculum"][1]["teacher_env_steps"] = 0
+    changed = config_differences(saved, config)
+    assert "curriculum.1(C1_single_open).teacher: rule -> planner" in changed
+    assert "curriculum.1(C1_single_open).teacher_env_steps: 0 -> 1000000" in changed
+    assert all("teacher" in line for line in changed)
+
+
+def test_resume_rejects_another_experiment_unless_branching_is_explicit(tmp_path, capsys):
+    from dataclasses import replace
+
+    from dronesim.training.trainer import PPOTrainer
+
+    base = load_training_config("configs/train_small.yaml")
+    config = replace(
+        base, device="cpu", num_envs=2, run_dir=str(tmp_path / "a"),
+        ppo=replace(base.ppo, rollout_steps=64),
+    )
+    first = PPOTrainer(config)
+    path = first.save_checkpoint(tmp_path / "a.pt")
+    first.train(max_updates=0, save_final_checkpoint=False)
+    record = (tmp_path / "a" / "config.json").read_text(encoding="utf-8")
+    other = PPOTrainer(replace(config, seed=7))
+    with pytest.raises(ValueError, match="seed: 42 -> 7"):
+        other.load_checkpoint(path)
+    # The rejected attempt used the same directory and must leave its record alone.
+    assert (tmp_path / "a" / "config.json").read_text(encoding="utf-8") == record
+    other.load_checkpoint(path, allow_config_change=True)
+    assert "branching with changed settings" in capsys.readouterr().out
+    other.writer.close()
+    other.env.close()
+
+
+def _sweep(monkeypatch, root, *extra):
+    monkeypatch.setattr(
+        sys, "argv",
+        ["run_sweep.py", "--configs", "configs/train_small.yaml", "--root", str(root), *extra],
+    )
+    run_sweep.main()
+
+
+def test_sweep_refuses_a_directory_from_another_experiment(monkeypatch, tmp_path, capsys):
+    run_dir = tmp_path / "train_small" / "seed-42"
+    run_dir.mkdir(parents=True)
+    saved = json.loads(json.dumps(load_training_config("configs/train_small.yaml").to_dict()))
+    (run_dir / "config.json").write_text(json.dumps(saved), encoding="utf-8")
+    _sweep(monkeypatch, tmp_path, "--seeds", "42", "--dry-run")
+    assert "start:" in capsys.readouterr().out
+    saved["curriculum"][1]["teacher_env_steps"] = 0
+    (run_dir / "config.json").write_text(json.dumps(saved), encoding="utf-8")
+    with pytest.raises(SystemExit) as stopped:
+        _sweep(monkeypatch, tmp_path, "--seeds", "43", "42", "--dry-run")
+    out = capsys.readouterr().out
+    assert stopped.value.code == 2
+    assert "teacher_env_steps: 0 -> 1000000" in out and "start:" not in out
+
+
+def test_sweep_skips_a_student_that_never_passed(monkeypatch, tmp_path, capsys):
+    failed = tmp_path / "train_small" / "seed-1"
+    failed.mkdir(parents=True)
+    (failed / "teacher_failed.json").write_text("{}", encoding="utf-8")
+    _sweep(monkeypatch, tmp_path, "--seeds", "1", "2", "--dry-run")
+    out = capsys.readouterr().out
+    assert "student never passed" in out
+    assert "start:" in out and "seed-2" in out

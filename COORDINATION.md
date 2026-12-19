@@ -46,7 +46,9 @@ Small 有 1,776,028 个参数，Large 有 22,652,896 个参数。地图 CNN 输�
 
 每个重新训练的消融条件使用独立的 YAML 和 `run_dir`；推理时输入屏蔽（`no_map`、`no_peers`、机号置换、优先级/截止时间互换）与重新训练消融在报告中严格区分（`ablation_type`）。正式实验建议至少使用 3 个独立训练种子、同一组隔离测试场景（保存 SHA-256 哈希），并使用 `dronesim.training.benchmark_suite.paired_difference_ci` 报告配对差值与 95% 置信区间。当前仓库未包含已跑完的 40M/400M 多种子正式训练结果，相关数值结论待长训验证。
 
-`dronesim-train` 可用 `--seed` 和 `--run-dir` 覆盖 YAML 中的种子和输出目录，生效配置写入 `run_dir/config.json`。多配置、多种子训练用批量脚本依次执行，每组写入 `artifacts/sweeps/<配置名>/seed-<种子>`。已达到预算的组合会跳过，中断的组合从最新断点继续：
+`dronesim-train` 可用 `--seed` 和 `--run-dir` 覆盖 YAML 中的种子和输出目录，生效配置写入 `run_dir/config.json`。多配置、多种子训练用批量脚本依次执行，每组写入 `artifacts/sweeps/<配置名>/seed-<种子>`。已达到预算的组合会跳过，中断的组合从最新断点继续。
+
+续训要求设置与断点一致：课程、教师、模型、PPO、奖励或种子不同时，`--resume` 会列出差异并拒绝。需要有意从旧断点分出新实验时，换一个 `--run-dir` 并加 `--allow-config-change`。批量脚本发现目录里是另一组设置的实验时，会在训练开始前停止。教师阶段到 `teacher_max_env_steps` 仍未通过考核的训练会停止并写入 `teacher_failed.json`，批量脚本会跳过它，继续下一组：
 
 ```bash
 python examples/run_sweep.py --configs configs/ablation_small_team.yaml configs/ablation_small_ippo.yaml --seeds 42 43 44 --device cuda:0

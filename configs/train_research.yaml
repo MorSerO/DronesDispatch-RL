@@ -81,6 +81,7 @@ curriculum:
     promotion_hold_steps: 500000
     max_env_steps: 0
     teacher_env_steps: 1000000
+    teacher_max_env_steps: 3000000  # 仍未通过考核则停止本次训练，不强行晋级
     teacher_update_epochs: 1
     # 示范预算是最低步数；训练/保留场景的确定性和采样成功率均达标才撤除老师。
     teacher_eval_interval_steps: 100000
@@ -104,6 +105,7 @@ curriculum:
     # 达到本级门槛后撤除；C2 起的多机阶段没有教师，起飞协调仍由 PPO 自行学习。
     teacher: planner
     teacher_env_steps: 1000000
+    teacher_max_env_steps: 3000000  # 仍未通过考核则停止本次训练，不强行晋级
     teacher_eval_interval_steps: 100000
     teacher_map_refresh_interval_steps: 65536
     teacher_min_control_probability: 0.2

@@ -5,6 +5,10 @@ already reached the configured step budget is skipped. An interrupted pair resum
 its newest checkpoint (``final.pt`` or ``step-*.pt``, by modification time). Ctrl+C stops
 the current run cleanly (the trainer saves ``final.pt``) and ends the sweep.
 
+A directory whose recorded ``config.json`` describes a different experiment stops the sweep
+before anything is trained. A pair whose student never passed its teacher's check
+(``teacher_failed.json``) is reported and skipped.
+
 Example:
     python examples/run_sweep.py --configs configs/train_small.yaml \
         configs/ablation_small_ippo.yaml --seeds 42 43 44 --device cuda:0
@@ -17,9 +21,10 @@ import argparse
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from dronesim.training.config import load_training_config
+from dronesim.training.config import TrainingConfig, config_differences, load_training_config
 
 TRAIN_ENTRY = "import sys; from dronesim.cli import train_main; sys.exit(train_main())"
 
@@ -51,6 +56,20 @@ def newest_checkpoint(run_dir: Path) -> Path | None:
     return max(existing, key=lambda path: path.stat().st_mtime) if existing else None
 
 
+def effective_config(config: Path, seed: int, args: argparse.Namespace) -> TrainingConfig:
+    """The configuration the trainer will run with, including this sweep's overrides."""
+    loaded = replace(load_training_config(config), seed=seed)
+    return loaded if args.num_envs is None else replace(loaded, num_envs=args.num_envs)
+
+
+def conflicting_settings(run_dir: Path, config: TrainingConfig) -> list[str]:
+    """Differences from the experiment already recorded in `run_dir` (empty when none)."""
+    record = run_dir / "config.json"
+    if not record.exists():
+        return []
+    return config_differences(json.loads(record.read_text(encoding="utf-8")), config)
+
+
 def build_command(
     config: Path, seed: int, run_dir: Path, args: argparse.Namespace, resume: Path | None
 ) -> list[str]:
@@ -80,6 +99,18 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="print the plan without training")
     args = parser.parse_args()
 
+    blocked = False
+    for config in args.configs:
+        for seed in args.seeds:
+            run_dir = args.root / config.stem / f"seed-{seed}"
+            differences = conflicting_settings(run_dir, effective_config(config, seed, args))
+            if differences:
+                blocked = True
+                print(f"{run_dir} holds a different experiment:\n  " + "\n  ".join(differences))
+    if blocked:
+        print("nothing was trained; use another --root or move the old directory away")
+        sys.exit(2)
+
     for config in args.configs:
         budget = args.total_steps or load_training_config(config).ppo.total_env_steps
         for seed in args.seeds:
@@ -87,6 +118,10 @@ def main() -> None:
             done = reached_steps(run_dir)
             if done >= budget:
                 print(f"skip {run_dir}: {done:,}/{budget:,} steps already trained", flush=True)
+                continue
+            failure = run_dir / "teacher_failed.json"
+            if failure.exists():
+                print(f"skip {run_dir}: student never passed, see {failure}", flush=True)
                 continue
             resume = newest_checkpoint(run_dir) if done else None
             command = build_command(config, seed, run_dir, args, resume)
@@ -112,6 +147,9 @@ def main() -> None:
             if returncode != 0:
                 print(f"run failed with exit code {returncode}: {run_dir}", flush=True)
                 sys.exit(returncode)
+            if failure.exists():
+                print(f"student never passed the teacher check: {run_dir}", flush=True)
+                continue
             if reached_steps(run_dir) < budget:
                 print("run stopped before its budget; rerun the same command to resume")
                 return

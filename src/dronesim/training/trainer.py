@@ -19,6 +19,7 @@ from dronesim.training.buffer import RolloutBuffer, TeacherBuffer
 from dronesim.training.config import (
     TrainingConfig,
     automatic_minibatch_size,
+    config_differences,
 )
 from dronesim.training.curriculum import build_curriculum_env
 from dronesim.training.model import CloudBrainActorCritic
@@ -36,10 +37,7 @@ class PPOTrainer:
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         self.writer = SummaryWriter(self.run_dir / "tensorboard")
         self.metrics_path = self.run_dir / "metrics.jsonl"
-        # Record the effective configuration (after CLI overrides) for reproducibility.
-        (self.run_dir / "config.json").write_text(
-            json.dumps(config.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        self.teacher_failure_path = self.run_dir / "teacher_failed.json"
         self.model =CloudBrainActorCritic(config.model).to(self.device)
         self.ppo = PPOOptimizer(self.model, config.ppo, self.device)
         self._teachers: dict[str, EnvController] = {}
@@ -81,6 +79,12 @@ class PPOTrainer:
 
     def train(self, max_updates: int | None = None, save_final_checkpoint: bool = True) -> None:
         started = time.perf_counter()
+        # Record the effective configuration (after CLI overrides) for reproducibility. Written
+        # only once training starts, so a rejected resume cannot overwrite the original record.
+        (self.run_dir / "config.json").write_text(
+            json.dumps(self.config.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        self.teacher_failure_path.unlink(missing_ok=True)
         print(
             f"model_parameters={self.model.parameter_count:,} device={self.device} "
             f"num_envs={self.config.num_envs} rollout={self.config.ppo.rollout_steps} "
@@ -158,6 +162,8 @@ class PPOTrainer:
                 self.teacher_buffer.clear()
             if teacher_ready:
                 self._finish_teacher_phase()
+            elif teacher_mode:
+                self._enforce_teacher_limit()
             if (
                 self.global_steps - self.last_checkpoint_steps
                 >= self.config.ppo.checkpoint_interval_steps
@@ -361,6 +367,31 @@ class PPOTrainer:
             self.observation = next_observation
         self._bootstrap_buffer()
         self.model.train()
+
+    def _enforce_teacher_limit(self) -> None:
+        """End the run when the student cannot pass, instead of imitating until the budget ends.
+
+        The unqualified student is never promoted: removing the teacher by step count alone is
+        what caused the first training collapse.
+        """
+        stage = self.config.curriculum[self.stage_index]
+        if not stage.teacher_max_env_steps or self.stage_steps < stage.teacher_max_env_steps:
+            return
+        self.stop_requested = True
+        outcome = {
+            "stage": stage.name,
+            "stage_steps": self.stage_steps,
+            "global_steps": self.global_steps,
+            "best_student_score": self.best_student_score,
+            "required_score": stage.teacher_success_threshold or stage.success_threshold,
+            "last_evaluation": self.student_evaluation,
+        }
+        self.teacher_failure_path.write_text(json.dumps(outcome, indent=2), encoding="utf-8")
+        print(
+            f"teacher_limit_reached stage={stage.name} stage_steps={self.stage_steps:,} "
+            f"best_student={self.best_student_score:.3f} required={outcome['required_score']:.3f}; "
+            "stopping, best-student.pt keeps the best student"
+        )
 
     def _finish_teacher_phase(self) -> None:
         """Start autonomous PPO on fresh episodes with no teacher KPI carryover."""
@@ -858,18 +889,23 @@ class PPOTrainer:
         print(f"checkpoint_saved={destination} steps={self.global_steps:,}")
         return destination
 
-    def load_checkpoint(self, path: str | Path) -> None:
+    def load_checkpoint(self, path: str | Path, *, allow_config_change: bool = False) -> None:
+        """Continue a run exactly, or with `allow_config_change` branch a new one from it."""
         state: dict[str, Any] = torch.load(path, map_location=self.device, weights_only=False)
         if state.get("version") != 2:
             raise ValueError(
                 "Legacy checkpoint: use --warm-start to retrain with student validation"
             )
-        saved_seed = state.get("config", {}).get("seed")
-        if saved_seed is not None and int(saved_seed) != self.config.seed:
-            print(
-                f"warning: resuming a seed={saved_seed} checkpoint with seed={self.config.seed}; "
-                "training maps will differ from the original run"
-            )
+        differences = config_differences(state["config"], self.config) if "config" in state else []
+        if differences:
+            listing = "\n  ".join(differences)
+            if not allow_config_change:
+                raise ValueError(
+                    "Checkpoint comes from a different experiment; its counters and results would "
+                    f"not be comparable:\n  {listing}\nUse a new run directory, or pass "
+                    "--allow-config-change to branch from it deliberately"
+                )
+            print(f"branching with changed settings:\n  {listing}")
         self.model.load_policy_weights(state["model"])
         self.model.constrain_action_std()
         self.ppo.load_state_dict(state["ppo"])

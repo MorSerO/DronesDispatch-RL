@@ -151,8 +151,13 @@ def _astar_2d(
     return waypoints
 
 
-def _clearance_costs(map_data: MapData, grid_n: int, clearance_m: float) -> list[float]:
-    """Per-cell traversal cost that rises smoothly near obstacles and the map boundary.
+_STRAIGHT_LINE_MARGIN_M = 6.0
+
+
+def _clearance_costs(
+    map_data: MapData, grid_n: int, clearance_m: float
+) -> tuple[list[float], list[float]]:
+    """Per-cell traversal cost, rising near obstacles and the boundary, and obstacle distance.
 
     Every building counts regardless of height: climbing and descending aircraft are
     below cruise altitude. Cells touching an obstacle stay traversable at a prohibitive
@@ -163,6 +168,7 @@ def _clearance_costs(map_data: MapData, grid_n: int, clearance_m: float) -> list
     dy = (bounds.y_max - bounds.y_min) / grid_n
     contact = 3.0
     costs: list[float] = []
+    distances: list[float] = []
     for iy in range(grid_n):
         cy = bounds.y_min + (iy + 0.5) * dy
         for ix in range(grid_n):
@@ -176,6 +182,8 @@ def _clearance_costs(map_data: MapData, grid_n: int, clearance_m: float) -> list
                 ),
                 default=float("inf"),
             )
+            near_zone = _point_near_nfz(cx, cy, map_data, _STRAIGHT_LINE_MARGIN_M)
+            distances.append(0.0 if near_zone else distance)
             if distance < contact or _point_near_nfz(cx, cy, map_data, contact):
                 costs.append(200.0)
                 continue
@@ -186,7 +194,25 @@ def _clearance_costs(map_data: MapData, grid_n: int, clearance_m: float) -> list
             if edge < 6.0 or _point_near_nfz(cx, cy, map_data, clearance_m):
                 cost += 4.0
             costs.append(cost)
-    return costs
+    return costs, distances
+
+
+def _line_is_clear(distances: list[float], grid_n: int, start: int, end: int) -> bool:
+    """Whether a straight flight between two cells keeps its distance from every obstacle.
+
+    The margin shrinks to what the endpoints themselves have, so a pad close to a building
+    can still be approached straight from its open side.
+    """
+    required = max(1.5, min(_STRAIGHT_LINE_MARGIN_M, distances[start], distances[end]))
+    y0, x0 = divmod(start, grid_n)
+    y1, x1 = divmod(end, grid_n)
+    samples = 2 * max(abs(x1 - x0), abs(y1 - y0), 1)
+    for k in range(samples + 1):
+        ix = int(x0 + (x1 - x0) * k / samples + 0.5)
+        iy = int(y0 + (y1 - y0) * k / samples + 0.5)
+        if distances[iy * grid_n + ix] < required:
+            return False
+    return True
 
 
 def _next_cells(costs: list[float], grid_n: int, goal: int) -> list[int]:
@@ -223,8 +249,9 @@ class SpatioTemporalPlannerController:
 
     With `replan=True` the route is looked up from the drone's current position at every
     step instead of being fixed when the task starts. The action then depends only on the
-    current state, which is what a teacher labeling student-visited states needs; the
-    default keeps the published baseline behavior.
+    current state, which is what a teacher labeling student-visited states needs. It heads
+    straight for the goal whenever that line is clear, so a detour always means an obstacle
+    rather than a grid artifact. The default keeps the published baseline behavior.
     """
 
     def __init__(
@@ -251,12 +278,14 @@ class SpatioTemporalPlannerController:
         self._waypoint_cursor: dict[tuple[int, int, int], int] = {}
         self.replan = replan
         self._field_env: weakref.ref[TensorDroneEnv] | None = None
-        self._cost_cache: dict[int, list[float]] = {}
+        self._cost_cache: dict[int, tuple[list[float], list[float]]] = {}
+        self._replan_cache: dict[tuple[int, int, int], int] = {}
         self._field_cache: dict[tuple[int, int], list[int]] = {}
 
     def reset_cache(self) -> None:
         self._field_env = None
         self._cost_cache.clear()
+        self._replan_cache.clear()
         self._field_cache.clear()
         self._grid_cache.clear()
         self._route_cache.clear()
@@ -295,7 +324,7 @@ class SpatioTemporalPlannerController:
         xy: tuple[float, float],
         goal_xy: tuple[float, float],
     ) -> tuple[float, float]:
-        """First point at least 8 m ahead on the cheapest route from the current position."""
+        """The goal if it can be reached straight, else the farthest visible point on the route."""
         bounds = env.scenarios[env_idx].map_data.bounds
         grid_n = self.grid_resolution
         dx = (bounds.x_max - bounds.x_min) / grid_n
@@ -311,18 +340,31 @@ class SpatioTemporalPlannerController:
             self._cost_cache[env_idx] = _clearance_costs(
                 env.scenarios[env_idx].map_data, grid_n, self.obstacle_clearance_m
             )
-        field = self._field_cache.get((env_idx, goal))
-        if field is None:
-            field = _next_cells(self._cost_cache[env_idx], grid_n, goal)
-            self._field_cache[(env_idx, goal)] = field
-        cell = cell_of(xy)
-        while cell != goal:
-            cell = field[cell]
-            iy, ix = divmod(cell, grid_n)
-            point = (bounds.x_min + (ix + 0.5) * dx, bounds.y_min + (iy + 0.5) * dy)
-            if cell != goal and math.hypot(point[0] - xy[0], point[1] - xy[1]) >= 8.0:
-                return point
-        return goal_xy
+        costs, distances = self._cost_cache[env_idx]
+        start = cell_of(xy)
+        waypoint = self._replan_cache.get((env_idx, goal, start))
+        if waypoint is None:
+            waypoint = goal
+            if not _line_is_clear(distances, grid_n, start, goal):
+                field = self._field_cache.get((env_idx, goal))
+                if field is None:
+                    field = _next_cells(costs, grid_n, goal)
+                    self._field_cache[(env_idx, goal)] = field
+                # Keep at least 8 m of look-ahead, then extend while the point stays visible.
+                waypoint = field[start]
+                sy, sx = divmod(start, grid_n)
+                while waypoint != goal:
+                    following = field[waypoint]
+                    wy, wx = divmod(waypoint, grid_n)
+                    reached = math.hypot((wx - sx) * dx, (wy - sy) * dy) >= 8.0
+                    if reached and not _line_is_clear(distances, grid_n, start, following):
+                        break
+                    waypoint = following
+            self._replan_cache[(env_idx, goal, start)] = waypoint
+        if waypoint == goal:
+            return goal_xy
+        iy, ix = divmod(waypoint, grid_n)
+        return bounds.x_min + (ix + 0.5) * dx, bounds.y_min + (iy + 0.5) * dy
 
     @torch.no_grad()
     def act(self, env: TensorDroneEnv) -> Tensor:

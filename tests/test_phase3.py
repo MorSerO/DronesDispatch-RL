@@ -213,3 +213,16 @@ def test_dual_policy_synchronized_replay_from_real_recordings(tmp_path) -> None:
         assert png.exists() and png.stat().st_size > 1000
     finally:
         viewer.close()
+
+
+def test_swap_task_attribute_changes_only_the_two_head_tasks() -> None:
+    stage = load_training_config("configs/train_small.yaml").curriculum[3]
+    scenario = build_split_scenarios(stage, split="test", episodes=1)[0][0]
+    for field in ("deadline", "priority"):
+        before = [[t for t in scenario.tasks if t.drone_id == d] for d in range(4)]
+        swapped = swap_task_attribute(scenario, field, 0, 1)
+        after = [[t for t in swapped.tasks if t.drone_id == d] for d in range(4)]
+        assert getattr(after[0][0], field) == getattr(before[1][0], field)
+        assert getattr(after[1][0], field) == getattr(before[0][0], field)
+        assert [chain[1:] for chain in after] == [chain[1:] for chain in before]
+        assert after[2:] == before[2:]
